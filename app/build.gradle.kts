@@ -13,8 +13,8 @@ android {
         applicationId = "top.aryun.botclient"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "1.0.6"
+        versionCode = 42
+        versionName = "1.0.7"
 
         /**
          * 快捷登录（只给测试用）：构建时传 `-PquickLoginAppId=xxx -PquickLoginAppSecret=yyy`，
@@ -33,28 +33,17 @@ android {
     }
 
     /**
-     * 两个渠道：
-     *  - standard：正式线，后续更新都发这个；
-     *  - personal：个人独立版，包名多一段 .personal，**与正式版互不覆盖**，可以同时装。
-     * 两者数据不互通（不同包名 = 不同 App）。
+     * 只有一个渠道：standard（正式版）。
+     *
+     * 早期的 personal 渠道（`.personal` 后缀 + 预置服务器地址做 outbox 同步）已整体移除——
+     * 那条「服务器托管」路线用户明确否掉了，数据来源只保留「网关推送 + 本地库」。
+     * 仍保留 flavor 维度，是为了让构建任务名继续叫 `assembleStandardRelease`。
      */
     flavorDimensions += "channel"
     productFlavors {
         create("standard") {
             dimension = "channel"
             manifestPlaceholders["appLabel"] = "官机客户端"
-            buildConfigField("String", "OUTBOX_URL", "\"\"")
-            buildConfigField("String", "OUTBOX_TOKEN", "\"\"")
-        }
-        create("personal") {
-            dimension = "channel"
-            applicationIdSuffix = ".personal"
-            versionNameSuffix = "-personal"
-            manifestPlaceholders["appLabel"] = "官机客户端·个人版"
-            // 个人版已停做（正式版不再走服务器托管路线），这里保留变体只为不打断既有构建任务名。
-            // 服务器地址与 token 已清空——公开仓库里不允许出现任何真实端点或凭证。
-            buildConfigField("String", "OUTBOX_URL", "\"\"")
-            buildConfigField("String", "OUTBOX_TOKEN", "\"\"")
         }
     }
 

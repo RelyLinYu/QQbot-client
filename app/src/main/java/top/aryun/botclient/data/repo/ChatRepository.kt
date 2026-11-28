@@ -156,43 +156,6 @@ class ChatRepository(private val db: AppDatabase) {
         messageDao.markRecalled(messageKey)
     }
 
-    /**
-     * 服务器回传的「机器人已发消息」落库。
-     *
-     * 必须落库：聊天页打开时会从库里重载该会话消息并覆盖内存，
-     * 只放内存会出现「列表里看得到、点进去就没了」。
-     */
-    suspend fun saveServer(
-        conversationKey: String,
-        itemId: String?,
-        text: String,
-        at: Long,
-        mediaUrl: String? = null,
-        mediaKind: String? = null,
-    ) {
-        val dedupKey = "srv:" + (itemId ?: "$at-${text.hashCode()}")
-        messageDao.insert(
-            MessageEntity(
-                key = dedupKey,
-                conversationKey = conversationKey,
-                dedupKey = dedupKey,
-                direction = "srv",
-                replyToMsgId = null,
-                authorId = "self",
-                authorName = "机器人",
-                msgType = mediaKind ?: "text",
-                text = text,
-                mediaJson = mediaUrl?.let {
-                    org.json.JSONObject().put("url", it).put("kind", mediaKind.orEmpty()).toString()
-                },
-                sentAt = at,
-                status = "sent",
-                platformMsgId = null,
-                quoteRef = null,
-            ),
-        )
-    }
-
     suspend fun setMuted(conversationKey: String, muted: Boolean) =
         conversationDao.setMuted(conversationKey, muted)
 

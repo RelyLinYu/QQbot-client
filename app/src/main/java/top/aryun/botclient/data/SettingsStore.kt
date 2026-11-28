@@ -124,34 +124,12 @@ class SettingsStore(context: Context) {
         prefs.edit().putStringSet(KEY_FULL_GROUPS, current + conversationKey).apply()
     }
 
-    // ---- 服务器消息同步（可选）----
-    // 平台不推送机器人自己发的消息，所以服务器上自动回复的内容只能靠服务器回传。
-
-    var outboxUrl: String
-        // 个人版把地址预置在 BuildConfig 里（正式版为空），装完即用。
-        get() = prefs.getString(KEY_OUTBOX_URL, null)?.takeIf { it.isNotBlank() }
-            ?: top.aryun.botclient.BuildConfig.OUTBOX_URL
-        set(value) = prefs.edit().putString(KEY_OUTBOX_URL, value.trim()).apply()
-
-    var outboxToken: String
-        get() = prefs.getString(KEY_OUTBOX_TOKEN, null)?.takeIf { it.isNotBlank() }
-            ?: top.aryun.botclient.BuildConfig.OUTBOX_TOKEN
-        set(value) = prefs.edit().putString(KEY_OUTBOX_TOKEN, value.trim()).apply()
-
-    /** 上次拉到的位置（Unix 毫秒），服务端按 `at > since` 返回。 */
-    var outboxSince: Long
-        get() = prefs.getLong(KEY_OUTBOX_SINCE, 0L)
-        set(value) = prefs.edit().putLong(KEY_OUTBOX_SINCE, value).apply()
-
     private companion object {
         const val PREFS = "guanji.settings"
         const val KEY_SEND_MODE = "send_mode"
         const val KEY_QUICK_LOGIN_DISABLED = "quick_login_disabled"
         const val KEY_FULL_GROUPS = "full_groups"
         const val KEY_PINNED = "pinned"
-        const val KEY_OUTBOX_URL = "outbox_url"
-        const val KEY_OUTBOX_TOKEN = "outbox_token"
-        const val KEY_OUTBOX_SINCE = "outbox_since"
         const val PREFIX_GROUP_NO = "group_no:"
         const val PREFIX_QQ = "qq:"
         const val PREFIX_AVATAR = "avatar:"

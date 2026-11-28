@@ -7,7 +7,7 @@ QQ 官方机器人只有后端 API、没有可视化前端 —— 它的主人�
 官机客户端把这块补上：**在手机上填自己机器人的 AppID + AppSecret 登录，App 自己维持网关长连接收发消息**，界面按 QQ / 微信的心智组织，让机器人像一个正常的 QQ 号那样可聊。
 
 - 包名：`top.aryun.botclient`
-- 版本：1.0.6（versionCode 41）
+- 版本：1.0.7（versionCode 42）
 - minSdk 26 / targetSdk 35
 
 ---

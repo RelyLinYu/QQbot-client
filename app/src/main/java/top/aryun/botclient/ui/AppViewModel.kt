@@ -27,8 +27,6 @@ import top.aryun.botclient.data.gateway.GatewayState
 import top.aryun.botclient.data.gateway.IncomingMessage
 import top.aryun.botclient.data.gateway.TargetKind
 import top.aryun.botclient.data.media.MediaKind
-import top.aryun.botclient.data.sync.OutboxItem
-import top.aryun.botclient.data.sync.OutboxSync
 import top.aryun.botclient.domain.ReplyWindowRegistry
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -188,12 +186,6 @@ class AppViewModel : ViewModel() {
     private var tokenCache: String? = null
     private var tokenExpiresAt = 0L
 
-    /** outbox 轮询只跑一条循环。 */
-    private var outboxPollingStarted = false
-
-    /** 只是为了「连不上时提示一次」，成功或报错一次后就置 false。 */
-    private var outboxFirstCheck = true
-
     init {
         // 构建期注入的快捷登录（构建时传 -PquickLoginAppId/-PquickLoginAppSecret）。
         // 正式发版不传参数 → 这两个是空串 → 行为与手动登录完全一致。
@@ -226,8 +218,7 @@ class AppViewModel : ViewModel() {
             // 先从本地库恢复上次的会话与消息——平台没有历史消息接口，本地库就是唯一记录。
             loadFromDb()
             gateway.ensureStarted()
-            // 正式版**不做**服务器 outbox 拉取：那是个人版（服务器托管）路线的配套。
-            // 这里刻意不启动轮询——本机客户端只认网关推送 + 本地库。
+            // 数据来源只有一条：网关推送 + 本地库。没有服务器托管、没有 outbox 轮询。
         }
     }
 
@@ -512,117 +503,6 @@ class AppViewModel : ViewModel() {
     }
 
     fun openSettings() = _state.update { it.copy(showSettings = true) }
-
-    /**
-     * 服务器消息同步：每 5 秒拉一次 outbox。
-     *
-     * 为什么要它：平台**不推送机器人自己发的消息**（实测 0 事件），也没有历史消息接口，
-     * 所以服务器自动回复的内容只能由服务器回传。地址留空即不启用。
-     */
-    private fun startOutboxPolling() {
-        // 只启动一次：登录后与冷启动都会调，重复启动会变成两倍轮询。
-        if (outboxPollingStarted) return
-        outboxPollingStarted = true
-        viewModelScope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(5_000)
-                val url = settings.outboxUrl
-                if (url.isBlank()) continue
-                val token = settings.outboxToken
-                val since = settings.outboxSince
-                OutboxSync.fetch(url, token, since)
-                    .onSuccess { items ->
-                        if (items.isNotEmpty()) {
-                            items.forEach { mergeOutboxItem(it) }
-                            settings.outboxSince = items.maxOf { it.at }
-                            // 成功一次后就别每轮都报错了。
-                            outboxFirstCheck = false
-                        }
-                        if (outboxFirstCheck) {
-                            outboxFirstCheck = false
-                            _state.update { it.copy(notice = "服务器同步已连上（暂无新消息）") }
-                        }
-                    }
-                    .onFailure { e ->
-                        // 只在第一次失败时提示，之后静默：同步不该反复打扰使用。
-                        if (outboxFirstCheck) {
-                            outboxFirstCheck = false
-                            _state.update { it.copy(error = "服务器同步失败：${e.message}（地址 $url）") }
-                        }
-                    }
-                // 失败静默：同步只是补充信息，不该打断正常使用。
-            }
-        }
-    }
-
-    private fun mergeOutboxItem(item: OutboxItem) {
-        val key = item.conversationKey
-        if (!key.startsWith("group:") && !key.startsWith("c2c:")) return
-        val kind = if (key.startsWith("group:")) TargetKind.Group else TargetKind.C2c
-        val targetId = key.substringAfter(':')
-
-        val entry = ChatMessageUi(
-            key = "srv:" + (item.id ?: "$key|${item.at}|${item.text.hashCode()}"),
-            direction = "srv",
-            authorName = "机器人",
-            authorId = "self",
-            text = item.text,
-            at = item.at,
-            mediaUrl = item.mediaUrl,
-            mediaKind = item.mediaKind,
-        )
-
-        _state.update { st ->
-            if (st.messages[key].orEmpty().any { it.key == entry.key }) return@update st
-            val existing = st.conversations.firstOrNull { it.key == key }
-            val conv = ConversationUi(
-                key = key,
-                kind = kind,
-                targetId = targetId,
-                displayName = existing?.displayName?.takeIf { it.isNotBlank() }
-                    ?: if (kind == TargetKind.Group) "群 ${shortId(targetId)}" else shortId(targetId),
-                // 用户设置必须沿用旧值：outbox 合并重建会话时漏掉 muted，
-                // 每来一条服务器消息就会把免打扰冲回 false（这个坑犯过一次）。
-                muted = existing?.muted ?: false,
-                unread = existing?.unread ?: 0,
-                lastText = item.text,
-                lastAt = item.at,
-            )
-            st.copy(
-                conversations = (st.conversations.filterNot { it.key == key } + conv)
-                    .sortedByDescending { it.lastAt },
-                messages = st.messages + (key to (st.messages[key].orEmpty() + entry)),
-            )
-        }
-
-        // 同步落库：否则进聊天页时会被库里的旧数据覆盖掉（列表有、点进去没）。
-        viewModelScope.launch {
-            runCatching {
-                repo.saveServer(key, item.id, item.text, item.at, item.mediaUrl, item.mediaKind)
-            }
-        }
-    }
-
-    /** 保存并立即试拉一次；成功失败都给反馈。 */
-    fun saveOutbox(url: String, token: String) {
-        settings.outboxUrl = url
-        settings.outboxToken = token
-        if (url.isBlank()) {
-            _state.update { it.copy(notice = "已关闭服务器同步") }
-            return
-        }
-        viewModelScope.launch {
-            OutboxSync.fetch(url, token, settings.outboxSince)
-                .onSuccess { items ->
-                    items.forEach { mergeOutboxItem(it) }
-                    if (items.isNotEmpty()) settings.outboxSince = items.maxOf { it.at }
-                    _state.update {
-                        it.copy(notice = if (items.isEmpty()) "同步已开启（暂无新消息）" else "同步已开启，拉到 ${items.size} 条")
-                    }
-                }
-                .onFailure { e -> _state.update { it.copy(error = "同步失败：${e.message}") } }
-        }
-    }
 
     fun closeSettings() = _state.update { it.copy(showSettings = false) }
 
