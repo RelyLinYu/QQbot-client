@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">官机客户端</string>
+    <string name="gateway_channel_name">连接状态</string>
+    <string name="gateway_channel_desc">保持与 QQ 机器人网关的长连接</string>
+    <string name="gateway_notification_title">官机客户端</string>
+</resources>

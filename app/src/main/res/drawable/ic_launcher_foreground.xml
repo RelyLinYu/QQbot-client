@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：108dp 画布，安全区 72dp 居中。
+     造型：天线 + 内含机器人眼睛的对话气泡。纯几何，48dp 下也清楚。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 天线杆 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52.8,27 h2.4 v11 h-2.4 z" />
+
+    <!-- 天线小球 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,24 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0" />
+
+    <!-- 对话气泡（左下角小尾巴） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41,38 H67 A10,10 0 0 1 77,48 V58 A10,10 0 0 1 67,68 H53 L43.5,78 V68 H41 A10,10 0 0 1 31,58 V48 A10,10 0 0 1 41,38 Z" />
+
+    <!-- 眼睛 -->
+    <path
+        android:fillColor="#0A6BE0"
+        android:pathData="M45,53 m-3.4,0 a3.4,3.4 0 1,0 6.8,0 a3.4,3.4 0 1,0 -6.8,0" />
+    <path
+        android:fillColor="#0A6BE0"
+        android:pathData="M63,53 m-3.4,0 a3.4,3.4 0 1,0 6.8,0 a3.4,3.4 0 1,0 -6.8,0" />
+
+    <!-- 嘴 -->
+    <path
+        android:fillColor="#0A6BE0"
+        android:pathData="M50,60.5 h8 a2,2 0 0 1 0,4 h-8 a2,2 0 0 1 0,-4 z" />
+</vector>

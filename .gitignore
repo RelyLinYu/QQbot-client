@@ -1,0 +1,43 @@
+# Gradle / AGP
+.gradle/
+.gradle-native/
+.kotlin/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 构建产物：APK 走 GitHub Releases，不进仓库
+*.apk
+*.aab
+*.ap_
+*.jar
+
+# 工作区临时物 / 本机资料
+.tmp/
+.dsh-meow/
+.qqspec/
+assets/
+icon_out/
+build-log.txt
+ui-preview.png
+
+# 本机探针脚本与验证产物（含真实端点与凭证，绝不入库）
+/*.mjs
+/*.ps1
+/build-apk.bat
+/setup-sdk.ps1
+/setup-sdk2.bat
+# gradlew.bat 是 Gradle wrapper 的一部分，必须入库
+!/gradlew.bat
+/待验收*.md
+/M1-验证报告.md
+/M2-验证报告.md
+/服务器消息同步-接口约定.md
+/博客初稿*.md
