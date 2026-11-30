@@ -25,9 +25,14 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.LocalOverscrollConfiguration
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -81,6 +86,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,7 +97,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -116,6 +125,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -126,6 +136,7 @@ import top.aryun.botclient.data.SendMode
 import top.aryun.botclient.data.gateway.GatewayState
 import top.aryun.botclient.data.gateway.TargetKind
 import top.aryun.botclient.data.media.MediaKind
+import top.aryun.botclient.ui.theme.BubbleShapes
 import top.aryun.botclient.ui.theme.Tokens
 import top.yukonga.miuix.kmp.basic.Button as MiuixButton
 import top.yukonga.miuix.kmp.basic.TextField as MiuixTextField
@@ -153,7 +164,13 @@ fun AppRoot(viewModel: AppViewModel) {
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // 背景必须铺满**整个窗口**（含状态栏/导航栏区域），否则 safeDrawingPadding 把 Surface
+    // 缩进去以后，状态栏那条露出的是窗口底色，和页面背景差一线，看起来像有一条分隔带。
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
         Surface(
         // safeDrawing 同时覆盖状态栏、导航栏与输入法：不加这层，标题会被状态栏压住，
         // 键盘升起时输入框也不会被顶上来。
@@ -237,6 +254,8 @@ fun AppRoot(viewModel: AppViewModel) {
                 onUnmuteMember = viewModel::unmuteMember,
                 onKickMember = viewModel::kickMember,
                 onLoadGroupMembers = viewModel::loadGroupMembers,
+                onResend = viewModel::resend,
+                onMediaRatio = viewModel::rememberMediaRatio,
             )
 
             else -> HomeScreen(
@@ -490,16 +509,6 @@ private fun HomeScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                     Spacer(Modifier.height(Tokens.Space.S))
                     NavigationDrawerItem(
-                        label = { Text("设置", style = MaterialTheme.typography.bodyLarge) },
-                        selected = false,
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onOpenSettings()
-                        },
-                        modifier = Modifier.padding(horizontal = Tokens.Space.XS),
-                    )
-                    NavigationDrawerItem(
                         label = { Text("退出", style = MaterialTheme.typography.bodyLarge) },
                         selected = false,
                         icon = { Icon(Icons.Default.ExitToApp, contentDescription = null) },
@@ -540,6 +549,7 @@ private fun HomeScreen(
                         onRemoveConversation = onRemoveConversation,
                         onGroupEdit = { groupEdit = it },
                         onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onGoContacts = { tab = 1 },
                     )
 
                     else -> ContactsContent(
@@ -620,17 +630,12 @@ private fun MessagesContent(
     onRemoveConversation: (String) -> Unit,
     onGroupEdit: (ConversationUi) -> Unit,
     onOpenDrawer: () -> Unit,
+    onGoContacts: () -> Unit,
 ) {
-    val filtered = remember(state.conversations, state.search, state.pinnedKeys) {
-        val base = if (state.search.isBlank()) {
-            state.conversations
-        } else {
-            state.conversations.filter {
-                it.displayName.contains(state.search, true) || it.lastText.contains(state.search, true)
-            }
-        }
-        // 置顶的排最前，其余仍按最后消息时间倒序。
-        base.sortedWith(
+    // 不再有搜索：用户明确要「删掉消息页顶部搜索框，不要搜索功能了」。
+    // 置顶的排最前，其余按最后消息时间倒序。
+    val filtered = remember(state.conversations, state.pinnedKeys) {
+        state.conversations.sortedWith(
             compareByDescending<ConversationUi> { it.key in state.pinnedKeys }
                 .thenByDescending { it.lastAt },
         )
@@ -648,9 +653,6 @@ private fun MessagesContent(
             }
             Text("消息", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = onOpenSearch) {
-                Text("搜索", style = MaterialTheme.typography.bodySmall)
-            }
         }
         Row(
             modifier = Modifier.padding(horizontal = Tokens.Space.L),
@@ -685,45 +687,41 @@ private fun MessagesContent(
             }
         }
 
-        Spacer(Modifier.height(Tokens.Space.S))
-        // MiuiX 输入框（小米那套填充式圆角）
-        MiuixTextField(
-            value = state.search,
-            onValueChange = onSearch,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Tokens.Space.L),
-        )
-        Spacer(Modifier.height(Tokens.Space.S))
-
+        Spacer(Modifier.height(Tokens.Space.XS))
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
         if (filtered.isEmpty()) {
+            // 空状态必须带一个可执行的动作（规范 10 §二：别只说「暂无数据」）。
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    if (state.search.isBlank()) "还没有会话。\n让对方在群里 @ 机器人，或私聊它。" else "没有匹配的会话",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "还没有会话",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(Tokens.Space.XS))
+                    Text(
+                        "让对方在群里 @ 机器人，或私聊它",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(Tokens.Space.L))
+                    MiuixButton(onClick = onGoContacts) { Text("手动添加会话") }
+                }
             }
         } else {
             LazyColumn(contentPadding = PaddingValues(bottom = Tokens.Space.L)) {
-                items(filtered, key = { it.key }) { conv ->
+                itemsIndexed(filtered, key = { _, it -> it.key }) { index, conv ->
                     var menu by remember { mutableStateOf(false) }
-                    Box {
+                    // 增删/重排时让其余项平滑补位（规范 22 §1.4：高度和位移分工，
+                    // 这里被删项直接消失，其余项靠 animateItem 滑上来，不做高度过渡）。
+                    Box(modifier = Modifier.animateItem()) {
                         val pinnedRow = conv.key in state.pinnedKeys
+                        Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                // 置顶会话底色略深，和普通会话区分开。
-                                .background(
-                                    if (pinnedRow) {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    } else {
-                                        Color.Transparent
-                                    },
-                                )
                                 .combinedClickable(
                                     onClick = { onOpen(conv.key) },
                                     onLongClick = { menu = true },
@@ -735,20 +733,20 @@ private fun MessagesContent(
                                 AvatarBox(
                                     name = conv.displayName,
                                     url = avatarFor(state, conv),
-                                    size = 40.dp,
+                                    size = 42.dp,
                                 )
                                 if (conv.unread > 0) {
-                                    // 新通知红点贴在头像左上角（跟 QQ 一致）
+                                    // 未读贴**右上角**：左上角被置顶竖条占着，两个信号挤在 4px 内会糊成一坨。
                                     Box(
                                         modifier = Modifier
-                                            .align(Alignment.TopStart)
-                                            .offset(x = (-4).dp, y = (-4).dp)
-                                            // 免打扰时红点变灰（跟 QQ 一致）：状态还在，但不刺眼。
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = 5.dp, y = (-5).dp)
+                                            // 免打扰时角标变灰而不是消失：消失会让人以为没消息。
                                             .background(
                                                 if (conv.muted) {
-                                                    MaterialTheme.colorScheme.outline
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
                                                 } else {
-                                                    MaterialTheme.colorScheme.error
+                                                    Tokens.UnreadLight
                                                 },
                                                 CircleShape,
                                             )
@@ -814,14 +812,48 @@ private fun MessagesContent(
                                     }
                                 }
                                 Spacer(Modifier.height(Tokens.Space.XS))
-                                Text(
-                                    conv.lastText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    // 置顶用小字 + 左侧竖条，不再涂整行底色（那和选中态撞语义）。
+                                    if (pinnedRow) {
+                                        Text(
+                                            "置顶",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(end = 4.dp),
+                                        )
+                                    }
+                                    Text(
+                                        conv.lastText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
+                        }
+                        // 名单式：1px 发丝线分隔，最后一行不画
+                        if (index < filtered.lastIndex) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outline,
+                                thickness = 1.dp,
+                                modifier = Modifier.padding(start = Tokens.Space.L + 42.dp + Tokens.Space.M),
+                            )
+                        }
+                        }
+                        // 置顶：左侧 3dp 主色竖条（比涂整行底色更轻，也不和选中态撞语义）
+                        if (pinnedRow) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .padding(start = 6.dp)
+                                    .width(3.dp)
+                                    .height(26.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.primary,
+                                        RoundedCornerShape(2.dp),
+                                    ),
+                            )
                         }
 
                         DropdownMenu(
@@ -1350,6 +1382,15 @@ private fun GroupEditDialog(
 /** 全屏看图：点任意位置关闭，图片按 Fit 显示（不裁切）。 */
 @Composable
 private fun ImageViewer(url: String, onClose: () -> Unit) {
+    // 放大进入：真正的共享元素要跨 Dialog window（Compose 的 sharedElement 不支持），
+    // 这里用 scale 0.9 → 1 近似「放大打开」，比直接弹出有连续感。
+    val zoom = remember { androidx.compose.animation.core.Animatable(0.9f) }
+    LaunchedEffect(url) {
+        zoom.animateTo(
+            1f,
+            androidx.compose.animation.core.tween(220, easing = Motion.SilkEasing),
+        )
+    }
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -1360,7 +1401,11 @@ private fun ImageViewer(url: String, onClose: () -> Unit) {
                 .fillMaxSize()
                 .background(Color.Black)
                 .safeDrawingPadding()
-                .clickable(onClick = onClose),
+                .clickable(onClick = onClose)
+                .graphicsLayer {
+                    scaleX = zoom.value
+                    scaleY = zoom.value
+                },
             contentAlignment = Alignment.Center,
         ) {
             RemoteImage(
@@ -1950,6 +1995,179 @@ private fun adminSummaryText(admin: GroupAdminUi): String {
     }
 }
 
+/**
+ * 从媒体 URL 里抠文件名。
+ *
+ * 平台的文件消息正文经常只有一个「文件」两个字、`attachments[].filename` 也可能为空，
+ * 但 URL 的 path 末段通常带着原始文件名，这是最后一道兜底。
+ */
+private fun fileNameFromUrl(url: String?): String? {
+    if (url.isNullOrBlank()) return null
+    val last = url.substringBefore('?').substringAfterLast('/')
+    if (last.isBlank()) return null
+    val decoded = runCatching { java.net.URLDecoder.decode(last, "UTF-8") }.getOrDefault(last)
+    return decoded.takeIf { it.contains('.') && it.length > 3 }
+}
+
+/**
+ * 把平台给的成员角色归一成 [owner] / [admin] / null。
+ *
+ * 不能只认小写 `owner`：平台字段可能大小写不一致，也不排除返回中文。
+ * 归一放在一个函数里，界面上所有地方（气泡标签、成员列表）都走它。
+ */
+private fun roleKind(raw: String?): String? {
+    val v = raw?.trim()?.lowercase() ?: return null
+    return when {
+        v.isEmpty() -> null
+        v == "owner" || v == "群主" || v == "creator" || v.contains("owner") -> "owner"
+        v == "admin" || v == "administrator" || v == "管理员" || v.contains("admin") -> "admin"
+        else -> null
+    }
+}
+
+/** 文件大小格式化，照 QQ 的写法：22.04 KB。 */
+private fun fileSizeText(bytes: Long?): String {
+    if (bytes == null || bytes <= 0) return "大小未知"
+    val kb = bytes / 1024.0
+    return when {
+        kb < 1 -> "$bytes B"
+        kb < 1024 -> String.format(java.util.Locale.US, "%.2f KB", kb)
+        else -> String.format(java.util.Locale.US, "%.2f MB", kb / 1024)
+    }
+}
+
+/**
+ * 文件消息卡片：左上文件名、右下大小、右上占位图。
+ * 下载中把「大小」换成进度百分比，完成后换成「已保存」，全程有反馈。
+ */
+@Composable
+private fun FileCardBubble(
+    fileName: String,
+    fileSize: Long?,
+    cardShape: androidx.compose.ui.graphics.Shape,
+) {
+    // 按扩展名给图标着色：音频红、视频蓝、其余灰。QQ 就是这么区分的。
+    val ext = fileName.substringAfterLast('.', "").lowercase()
+    val accent = when (ext) {
+        "mp3", "wav", "flac", "m4a", "aac" -> Color(0xFFFF4D4F)
+        "mp4", "mov", "mkv", "avi" -> Color(0xFF3B82F6)
+        "jpg", "jpeg", "png", "gif", "webp" -> Color(0xFF22C55E)
+        "pdf" -> Color(0xFFEF4444)
+        "zip", "rar", "7z" -> Color(0xFFF59E0B)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Box(
+        modifier = Modifier
+            // QQ 那种宽扁卡：236 宽、64 高（约 3.7:1）。
+            // 文件消息外层气泡是透明的（不画那层），所以卡片**自己**要有底和描边，
+            // 否则在一片背景色上只剩文字，看着像没边框。
+            .width(236.dp)
+            .height(64.dp)
+            .background(MaterialTheme.colorScheme.surface, cardShape)
+            .border(1.dp, MaterialTheme.colorScheme.outline, cardShape)
+            // 波纹在这层自己画：clip 和背景用同一个 shape，覆盖绝对贴合。
+            .clip(cardShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = LocalIndication.current,
+                onClick = {},
+            )
+            .padding(start = Tokens.Space.M, end = Tokens.Space.S),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .widthIn(max = 168.dp)
+                .padding(vertical = 10.dp),
+        ) {
+            Text(
+                fileName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.weight(1f))
+            // 大小固定在左下角（和 QQ 一致），不是紧贴文件名。
+            Text(
+                fileSizeText(fileSize),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        // 右侧类型图标（白底圆角块 + 彩色图形），只是视觉，不可点。
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .size(44.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color.White),
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(
+                    id = top.aryun.botclient.R.drawable.ic_file_generic,
+                ),
+                contentDescription = null,
+                modifier = Modifier.size(24.dp),
+                colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(accent),
+            )
+        }
+    }
+}
+
+/** 气泡外侧那个「双击重发」的小圆点。抽出来是因为左右两侧各要用一次。 */
+@Composable
+private fun ResendDot(onDoubleTap: () -> Unit, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .size(20.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f))
+            // 双击才重发：单击太容易在滑动时误触（之前误复读过别人的话）。
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { onDoubleTap() })
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(
+                id = top.aryun.botclient.R.drawable.ic_resend,
+            ),
+            contentDescription = "复制重发",
+            modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+/**
+ * 一条消息的排查用快照。
+ *
+ * 为什么要有它：卡片长得不对、引用点了不跳，这类问题光看界面看不出来，
+ * 必须拿到**用户环境里那条消息的原始字段**才能定位（项目规矩：修 bug 的验收标准是真实数据跑通）。
+ */
+private fun debugInfoOf(msg: ChatMessageUi, roleRaw: String? = null): String = buildString {
+    appendLine("key: ${msg.key}")
+    appendLine("direction: ${msg.direction}")
+    appendLine("authorName: ${msg.authorName}")
+    appendLine("authorId: ${msg.authorId}")
+    appendLine("at: ${msg.at}")
+    appendLine("mediaKind: ${msg.mediaKind}")
+    appendLine("mediaUrl: ${msg.mediaUrl}")
+    appendLine("platformMsgId: ${msg.platformMsgId}")
+    appendLine("quoteRef: ${msg.quoteRef}")
+    appendLine("quotedPreview: ${msg.quotedPreview}")
+    appendLine("quotedRefIdx: ${msg.quotedRefIdx}")
+    appendLine("recalled: ${msg.recalled}")
+    appendLine("isBot: ${msg.isBot}")
+    appendLine("memberRole: ${roleRaw ?: "(未取到)"}")
+    appendLine("roleMapped: ${roleKind(roleRaw) ?: "(未匹配)"}")
+    appendLine("authorJson: ${msg.authorJson ?: "(无)"}")
+    appendLine("arkJson: ${msg.arkJson ?: "（无）"}")
+    append("text: ${msg.text}")
+}
+
 /** 禁言到期时刻：当天只给时分，跨天补上日期——群里最关心的是「什么时候能说话」。 */
 private fun muteUntilText(at: Long): String {
     val sameDay = android.text.format.DateUtils.isToday(at)
@@ -1966,7 +2184,7 @@ private fun ChatScreen(
     onSend: () -> Unit,
     onQuote: (ChatMessageUi) -> Unit,
     onClearQuote: () -> Unit,
-    onMention: (String) -> Unit,
+    onMention: (String, String) -> Unit,
     onClearNotice: () -> Unit,
     onClearError: () -> Unit,
     onRecall: (ChatMessageUi) -> Unit,
@@ -1980,6 +2198,8 @@ private fun ChatScreen(
     onUnmuteMember: (String, String, String) -> Unit,
     onKickMember: (String, String, String) -> Unit,
     onLoadGroupMembers: (String, Boolean) -> Unit,
+    onResend: (ChatMessageUi) -> Unit,
+    onMediaRatio: (ChatMessageUi, Float) -> Unit,
 ) {
     val motionOn = rememberMotionEnabled()
     val key = state.openChatKey ?: return
@@ -2015,22 +2235,56 @@ private fun ChatScreen(
      * 用户要的就是「定位不到就算了」，不该弹错误。
      * 注意列表是 reverseLayout + asReversed()，所以索引要翻过来算。
      */
+    val quoteContext = androidx.compose.ui.platform.LocalContext.current
     val jumpToQuote: (ChatMessageUi) -> Unit = { target ->
         val refIdx = target.quotedRefIdx
         val pos = if (refIdx == null) {
             -1
         } else {
-            filteredMessages.indexOfFirst { it.quoteRef == refIdx }
+            // 先用 quoteRef 匹配；全量群里 ref_idx 常常就是事件 id，再拿 platformMsgId 兜一次
+            filteredMessages.indexOfFirst { it.quoteRef == refIdx || it.platformMsgId == refIdx }
         }
         if (pos >= 0) {
             val reversedIndex = (filteredMessages.size - 1 - pos).coerceAtLeast(0)
             val targetKey = filteredMessages[pos].key
             quoteScope.launch {
+                // 平滑滚到目标（不要用 scrollToItem：那是**瞬移**，视觉上就是「闪一下」）。
+                // 长距离滚动必须让用户看见过程，才知道是从哪儿跳到哪儿。
                 listState.animateScrollToItem(reversedIndex)
+                // ⚠️ scrollToItem 返回时 layoutInfo **还没反映新位置**（要等下一次测量）。
+                // 之前直接读 visibleItemsInfo，经常拿到 null → 居中那步被跳过 →
+                // 目标只停在贴底位置，看起来就是「没回弹到原消息位置」。
+                // 这里等两帧再读，拿到真实位置。
+                withFrameNanos { }
+                val info = listState.layoutInfo.visibleItemsInfo
+                    .firstOrNull { it.index == reversedIndex }
+                    ?: run {
+                        withFrameNanos { }
+                        listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == reversedIndex }
+                    }
+                if (info != null) {
+                    val viewport = listState.layoutInfo.viewportSize.height
+                    val targetTop = (viewport - info.size) / 2
+                    listState.animateScrollBy((info.offset - targetTop).toFloat())
+                }
                 // 滚到位之后再亮：滚的过程中亮，用户根本看不清亮的是哪条。
                 highlightKey = targetKey
                 highlightTick += 1
+                // 动画总时长约 2s（260+1100+620）。播完就把 key 清掉：
+                // 否则列表复用这个条目时会重建 LaunchedEffect，把「加深效果」再放一遍
+                // （用户报「上滑触顶时之前点过的消息又亮了一下」）。
+                delay(2000)
+                if (highlightKey == targetKey) highlightKey = null
             }
+        } else {
+            // 找不到目标时不能静默 —— 用户分不清是「没跳」还是「跳错了」。
+            android.widget.Toast
+                .makeText(
+                    quoteContext,
+                    "定位不到这条原消息（不在本地记录里）",
+                    android.widget.Toast.LENGTH_SHORT,
+                )
+                .show()
         }
     }
     var profileTarget by remember { mutableStateOf<ChatMessageUi?>(null) }
@@ -2115,6 +2369,10 @@ private fun ChatScreen(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
+        // 关掉 overscroll 的拉伸/辉光：滑到顶时那块深色标记是系统默认效果，
+        // 在聊天页里看起来像渲染错误（用户报「莫名出现深色回弹标记」）。
+        @Suppress("DEPRECATION")
+        CompositionLocalProvider(LocalOverscrollConfiguration provides null) {
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -2147,10 +2405,28 @@ private fun ChatScreen(
                     onForward = { text -> forwardText = text },
                     onSelect = { selectedText = it },
                     onJumpToQuote = jumpToQuote,
+                    onResend = onResend,
+                    onMediaRatio = onMediaRatio,
+                    // 角色来源按可靠性排序：
+                    // ① 消息事件 author 里自带的 member_role（朋友实测有，最准、零额外请求）
+                    // ② bot_state（只对机器人自己有效）
+                    // ③ 群成员列表（要白名单，且要等拉取）
+                    roleRaw = msg.memberRoleRaw ?: state.memberRoles[msg.authorId],
+                    roleTag = roleKind(
+                        msg.memberRoleRaw
+                            ?: if (
+                                msg.isBot && state.botAdmin[state.openChatKey] == GroupAdminStatus.Admin
+                            ) {
+                                "admin"
+                            } else {
+                                state.memberRoles[msg.authorId]
+                            },
+                    ),
                     highlightSignal = if (highlightKey == msg.key) highlightTick else 0,
                 )
                 }
             }
+        }
         }
 
         var lastQuote by remember { mutableStateOf<ChatMessageUi?>(null) }
@@ -2190,6 +2466,17 @@ private fun ChatScreen(
                 .background(MaterialTheme.colorScheme.background)
                 .padding(horizontal = Tokens.Space.S, vertical = Tokens.Space.XS),
         ) {
+            // loading 延迟 120ms 再显示：发得快的消息根本看不到「发送中…」这个闪。
+            // 按钮禁用仍然立刻生效（防重复提交是另一件事）。
+            var showSending by remember { mutableStateOf(false) }
+            LaunchedEffect(state.sending) {
+                if (state.sending) {
+                    delay(120)
+                    if (state.sending) showSending = true
+                } else {
+                    showSending = false
+                }
+            }
             var field by remember {
                 mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length)))
             }
@@ -2261,7 +2548,7 @@ private fun ChatScreen(
                     onClick = onSend,
                     enabled = canSend,
                 ) {
-                    Text(if (state.sending) "发送中" else "发送")
+                    Text(if (showSending) "发送中" else "发送")
                 }
             }
 
@@ -2293,7 +2580,7 @@ private fun ChatScreen(
                     }
                 }
             }
-            if (state.sending) {
+            if (showSending) {
                 Text(
                     "发送中…",
                     style = MaterialTheme.typography.labelSmall,
@@ -2399,7 +2686,7 @@ private fun MessageRow(
     msg: ChatMessageUi,
     selectedForQuote: Boolean,
     onQuote: (ChatMessageUi) -> Unit,
-    onMention: (String) -> Unit,
+    onMention: (String, String) -> Unit,
     onRecall: (ChatMessageUi) -> Unit,
     onDelete: (ChatMessageUi) -> Unit,
     onOpenProfile: (ChatMessageUi) -> Unit,
@@ -2410,6 +2697,15 @@ private fun MessageRow(
     onForward: (String) -> Unit,
     onSelect: (String) -> Unit,
     onJumpToQuote: (ChatMessageUi) -> Unit = {},
+    /** 复制重发。只有「能重发」的消息才显示那个小按钮。 */
+    onResend: (ChatMessageUi) -> Unit = {},
+    /** 图片解码出真实比例后回写（下次进会话直接按正确比例渲染）。 */
+    onMediaRatio: (ChatMessageUi, Float) -> Unit = { _, _ -> },
+
+    /** 这个发言人在群里的角色（已归一：`admin` / `owner`），用来在昵称后挂标签。 */
+    roleTag: String? = null,
+    /** 同一角色的**原始值**，只喂给调试信息，方便排查「为什么没匹配上」。 */
+    roleRaw: String? = null,
     /** 大于 0 时触发一次高亮（引用跳转定位提示）；0 = 不亮。 */
     highlightSignal: Int = 0,
 ) {
@@ -2456,6 +2752,8 @@ private fun MessageRow(
     val record = remember(msg.text, outgoing) {
         if (outgoing) null else ChatRecordParser.parse(msg.text)
     }
+    // 卡片也提前解析：气泡的点击分发要用到它（点卡片打开链接）。
+    val arkCard = remember(msg.arkJson) { parseArkCard(msg.arkJson) }
     /**
      * 左滑引用对**所有真实消息**开放：文字、图片、视频、语音、文件、卡片、聊天记录都行。
      *
@@ -2464,10 +2762,22 @@ private fun MessageRow(
      * 排除的只有两种：本地系统提示（`sys`，它根本不是平台上的一条消息、没有引用凭证），
      * 以及已撤回的（平台上已经没这条了，引用必然失败）。
      */
+    // 左滑引用对**所有真实消息**开放，自己发的也能引用。
+    // （曾经因为"引用自己的话没意义"擅自加过 direction == "in"，被用户直接否掉：
+    //  他要什么就是什么，别用我的合理性判断去削减功能。）
     val canQuote = msg.direction != "sys" &&
         !msg.recalled &&
         (msg.quoteRef != null || msg.platformMsgId != null)
-    var imageRatio by remember(msg.key) { mutableStateOf(4f / 3f) }
+    // 可重发：文本或媒体都行；卡片不行（发消息接口没有 ark 字段），系统提示也不行。
+    val canResend = msg.direction != "sys" &&
+        !msg.recalled &&
+        msg.arkJson == null &&
+        (msg.text.isNotBlank() || msg.mediaUrl != null)
+    // 优先用库里存的真实比例；没有就先用 0（未知）走占位，解码完回写。
+    // 以前初值写死 4:3，重进会话时竖图会先按 4:3 裁一刀再纠正——就是「重进后图片被遮挡」。
+    var imageRatio by remember(msg.key, msg.mediaRatio) {
+        mutableStateOf(msg.mediaRatio ?: 0f)
+    }
 
     Row(
         modifier = Modifier
@@ -2498,7 +2808,7 @@ private fun MessageRow(
                     .size(28.dp)
                     .combinedClickable(
                         onClick = { onOpenProfile(msg) },
-                        onLongClick = { onMention(msg.authorName) },
+                        onLongClick = { onMention(msg.authorId, msg.authorName) },
                     ),
             ) {
                 AvatarBox(name = msg.authorName, url = avatarUrl, size = 28.dp)
@@ -2507,81 +2817,169 @@ private fun MessageRow(
         }
 
         var menuOpen by remember { mutableStateOf(false) }
+        // 「查看原始数据」弹窗：标题 to 内容。既能看（可选中）又能复制。
+        var viewer by remember { mutableStateOf<Pair<String, String>?>(null) }
         val clipboard = LocalClipboardManager.current
         // 按压缩放（Telegram 那种「按了一下」的手感），松手用弹簧弹回。
         val press = rememberPressScale()
 
+        // 15-IM：自己 = 实心主色 + 白字；对方 = 白底 + 1px 发丝边。
+        // 气泡贴头像那一侧的上角收到 5dp，是「谁在说」的方向暗示，不能四角同圆角。
+        val bubbleShape = if (outgoing) BubbleShapes.Outgoing else BubbleShapes.Incoming
+        // 图片/视频本身就是一整块内容，外面再套一层气泡会多一圈底色和内边距（用户不要）。
+        // 带引用的媒体仍然要气泡：引用条得有底才能看清。
+        val mediaOnly = (
+            msg.mediaKind == "image" ||
+                msg.mediaKind == "video" ||
+                msg.mediaKind == "file"
+            ) && msg.quotedPreview == null
+        val bubbleColor = when {
+            mediaOnly -> Color.Transparent
+            outgoing -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.surface
+        }
+        val bodyTextColor = if (outgoing) {
+            MaterialTheme.colorScheme.onPrimary
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        }
+        val timeColor = if (outgoing) {
+            MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        }
+
         Box {
+            // 气泡外只放一层"头部"（昵称 / Bot / 时间）。气泡内只留消息本体——
+            // 用户明确要求「消息卡片里只包含消息本体，其他元素放外面」。
             Column(
-                modifier = Modifier
-                    .widthIn(max = 280.dp)
-                    .pressedScale(press)
-                    .background(
-                        color = if (outgoing) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        },
-                        shape = MaterialTheme.shapes.large,
-                    )
-                    // clip 必须在水波纹之前，否则长按/点击的浮层是矩形。
-                    .clip(MaterialTheme.shapes.large)
-                    .combinedClickable(
-                        interactionSource = press.interaction,
-                        indication = LocalIndication.current,
-                        onClick = {},
-                        onLongClick = { menuOpen = true },
-                    )
-                    .padding(horizontal = Tokens.Space.M, vertical = Tokens.Space.S),
+                horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start,
             ) {
-                // 头部：对方 = 昵称 + 时间；自己 = 只有时间（右边永远是自己，标「我」是噪音）。
-                if (outgoing) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!outgoing) {
                     Text(
-                        AppViewModel.timeFullText(msg.at),
+                        msg.authorName.ifBlank { "成员" },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.align(Alignment.End),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                } else {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            msg.authorName.ifBlank { "成员" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (msg.isBot) {
-                            Spacer(Modifier.width(Tokens.Space.XS))
+                    // Bot 与 群主/管理员 可以同时成立（机器人也能被设成群管理员），
+                    // 两个标签**都列出来**，顺序固定：身份在前、角色在后。
+                    // 顺序照 QQ：身份在前、Bot 在后（群主 > 管理员 > Bot）
+                    val badges = buildList {
+                        when (roleTag) {
+                            "owner" -> add("群主")
+                            "admin" -> add("管理员")
+                        }
+                        if (msg.isBot) add("Bot")
+                    }
+                    badges.forEach { badge ->
+                        Spacer(Modifier.width(Tokens.Space.XS))
+                        if (badge == "Bot") {
+                            // 机器人标识照 QQ 官方：蓝色线性小机器人图标，不带文字。
+                            androidx.compose.foundation.Image(
+                                painter = androidx.compose.ui.res.painterResource(
+                                    id = top.aryun.botclient.R.drawable.ic_bot_official,
+                                ),
+                                contentDescription = "机器人",
+                                modifier = Modifier.size(15.dp),
+                            )
+                        } else {
+                            // 身份标签照 QQ 配色：群主金黄、管理员绿。
+                            val badgeBg = if (badge == "群主") {
+                                Color(0xFFFFA726)
+                            } else {
+                                Color(0xFF00B96B)
+                            }
                             Box(
                                 modifier = Modifier
-                                    .background(
-                                        MaterialTheme.colorScheme.primaryContainer,
-                                        RoundedCornerShape(4.dp),
-                                    )
+                                    .background(badgeBg, RoundedCornerShape(4.dp))
                                     .padding(horizontal = 4.dp, vertical = 1.dp),
                             ) {
                                 Text(
-                                    "Bot",
+                                    badge,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = Color.White,
                                 )
                             }
                         }
-                        Spacer(Modifier.width(Tokens.Space.S))
-                        Text(
-                            AppViewModel.timeFullText(msg.at),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        )
                     }
+                    Spacer(Modifier.width(Tokens.Space.S))
                 }
+                Text(
+                    AppViewModel.timeFullText(msg.at),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.height(3.dp))
+
+            // 图标和气泡放在**同一行**里：这样它的位置只由气泡决定（间距固定、垂直居中对齐气泡），
+            // 不再受上方「昵称/时间」那行宽度的影响——之前短句时图标不跟着气泡走就是这个原因。
+            Row(verticalAlignment = Alignment.CenterVertically) {
+            if (outgoing && canResend) {
+                ResendDot(onDoubleTap = { onResend(msg) }, modifier = Modifier.padding(end = 8.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .pressedScale(press)
+                    .background(color = bubbleColor, shape = bubbleShape)
+                    .then(
+                        if (outgoing || mediaOnly) {
+                            Modifier
+                        } else {
+                            Modifier.border(1.dp, MaterialTheme.colorScheme.outline, bubbleShape)
+                        },
+                    )
+                    // clip 必须在水波纹之前，否则长按/点击的浮层是矩形。
+                    // 一律用气泡 shape（左上 5dp、其余 16dp）：文件卡片也用同一个，
+                    // 这样波纹和卡片严丝合缝，也不会跟别的消息长得不一样。
+                    .clip(bubbleShape)
+                    .combinedClickable(
+                        interactionSource = press.interaction,
+                        // 文件卡片的波纹由卡片**自己**画（同层 clip 才能严丝合缝）；
+                        // 气泡层再画一层就会和卡片圆角/内边距对不上。
+                        indication = if (msg.mediaKind == "file" && mediaOnly) {
+                            null
+                        } else {
+                            LocalIndication.current
+                        },
+                        // 点气泡：卡片 / 聊天记录 / 图片 / 视频 统一在这里分发。
+                        // **子元素一律不带 clickable** —— 那会吃掉父级的水平拖拽，
+                        // 表现就是「有的卡片能左滑引用、有的不能」（用户实测反馈）。
+                        onClick = {
+                            when {
+                                arkCard != null && arkCard.url.isNotBlank() -> openUrl(context, arkCard.url)
+                                record != null -> onOpenRecord(record)
+                                msg.mediaKind == "image" && msg.mediaUrl != null -> onOpenImage(msg.mediaUrl)
+                                msg.mediaKind == "video" && msg.mediaUrl != null -> onOpenVideo(msg.mediaUrl)
+                            }
+                        },
+                        onLongClick = { menuOpen = true },
+                    ),
+            ) {
+            Column(
+                modifier = Modifier.padding(
+                    start = if (mediaOnly) 0.dp else Tokens.Space.M,
+                    end = if (mediaOnly) 0.dp else Tokens.Space.M,
+                    top = if (mediaOnly) 0.dp else Tokens.Space.S,
+                    bottom = if (mediaOnly) 0.dp else Tokens.Space.S,
+                ),
+            ) {
                 if (msg.recalled) {
                     Text(
                         "已撤回",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        // 自己发的消息是主色实心底，红色调亮一点才看得清；
+                        // 对方的是白底，直接用 error 色。
+                        color = if (outgoing) {
+                            Color(0xFFFF8A8A)
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
                     )
                 }
                 if (selectedForQuote) {
@@ -2598,11 +2996,21 @@ private fun MessageRow(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            // 水波纹要画在底色之上，否则会被背景盖住
                             .clip(RoundedCornerShape(8.dp))
-                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
-                            // 点引用条 → 滚到被引用那条。定位不到（那条不在本地）就什么也不做。
-                            .clickable(enabled = msg.quotedRefIdx != null) { onJumpToQuote(msg) }
-                            .padding(horizontal = Tokens.Space.S, vertical = 4.dp),
+                            .background(
+                                // 引用体的底色比正文深一档，否则「引用的部分」和「我说的话」糊在一起
+                                if (outgoing) {
+                                    MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.22f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                            )
+                            // 点引用条 → 滚到被引用那条。**不按「有没有 ref_idx」禁用**：
+                            // 图片/聊天记录/卡片的引用经常拿不到 ref_idx，禁用了就完全没反应，
+                            // 用户会以为坏了。点下去找不到目标时静默即可。
+                            .clickable { onJumpToQuote(msg) }
+                            .padding(horizontal = Tokens.Space.S, vertical = 5.dp),
                     ) {
                         val cut = preview.indexOf('：')
                         val who = if (cut > 0) preview.substring(0, cut) else ""
@@ -2611,7 +3019,11 @@ private fun MessageRow(
                             Text(
                                 who,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = if (outgoing) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -2619,7 +3031,11 @@ private fun MessageRow(
                         Text(
                             body.ifBlank { "[非文本消息]" },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (outgoing) {
+                                MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -2627,25 +3043,33 @@ private fun MessageRow(
                     Spacer(Modifier.height(Tokens.Space.XS))
                 }
 
-                val ark = parseArkCard(msg.arkJson)
                 val kind = msg.mediaKind
                 val url = msg.mediaUrl
                 when {
-                    ark != null -> ArkCardBubble(ark) { link -> openUrl(context, link) }
+                    arkCard != null -> ArkCardBubble(arkCard)
 
-                    record != null -> ChatRecordBubble(record = record, onOpen = { onOpenRecord(record) })
+                    record != null -> ChatRecordBubble(record = record)
 
+                    // 图片/视频**不要**自己的 clickable：那会吃掉父级的水平拖拽，
+                    // 导致「图片/视频气泡左滑引不了」。点击交给气泡统一处理。
                     kind == "image" && url != null -> {
-                        val ratio = imageRatio.coerceIn(0.5f, 2.2f)
+                        val known = imageRatio > 0f
+                        val ratio = if (known) imageRatio.coerceIn(0.5f, 2.5f) else 1.4f
+                        // 表情包几乎都是方的，按小尺寸显示（120dp）；普通照片仍按 200dp。
+                        // 之前不分，表情包被拉得跟照片一样大，很怪。
+                        val imgWidth = if (known && ratio in 0.85f..1.18f) 120.dp else 200.dp
                         RemoteImage(
                             url = url,
                             modifier = Modifier
-                                .width(200.dp)
+                                .width(imgWidth)
                                 .aspectRatio(ratio)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onOpenImage(url) },
-                            contentScale = ContentScale.Crop,
-                            onAspect = { imageRatio = it },
+                                .clip(RoundedCornerShape(10.dp)),
+                            // 比例已知才 Crop（正好填满）；未知先用 Fit，宁可留白也不裁掉画面。
+                            contentScale = if (known) ContentScale.Crop else ContentScale.Fit,
+                            onAspect = {
+                                imageRatio = it
+                                onMediaRatio(msg, it)
+                            },
                         )
                     }
 
@@ -2653,18 +3077,32 @@ private fun MessageRow(
                         url = url,
                         modifier = Modifier
                             .size(200.dp, 120.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { if (url != null) onOpenVideo(url) },
+                            .clip(RoundedCornerShape(10.dp)),
                     )
 
                     kind == "voice" -> VoiceBubble(url = url)
-                    kind == "file" -> Text(
-                        msg.text.ifBlank { "[文件]" },
-                        style = MaterialTheme.typography.bodyMedium,
+                    kind == "file" -> FileCardBubble(
+                        // 三级兜底：平台给的 filename → URL 末段 → 正文 → 只能写「文件」
+                        fileName = msg.fileName
+                            ?.takeIf { it.isNotBlank() }
+                            ?: fileNameFromUrl(msg.mediaUrl)
+                            ?: msg.text.removePrefix("[文件]").trim()
+                                .takeIf { it.isNotBlank() && it != "文件" }
+                            ?: fileNameFromUrl(msg.text)
+                            ?: "文件",
+                        fileSize = msg.fileSize,
+                        cardShape = bubbleShape,
                     )
 
-                    else -> Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                    else -> Text(msg.text, style = MaterialTheme.typography.bodyMedium, color = bodyTextColor)
                 }
+            }
+
+            }
+            if (!outgoing && canResend) {
+                ResendDot(onDoubleTap = { onResend(msg) }, modifier = Modifier.padding(start = 8.dp))
+            }
+            }
             }
 
             DropdownMenu(
@@ -2674,6 +3112,9 @@ private fun MessageRow(
                 containerColor = MaterialTheme.colorScheme.surface,
                 tonalElevation = 2.dp,
                 shadowElevation = 8.dp,
+                // 不抢焦点：抢焦点会强制收起键盘，关掉后焦点回输入框又把键盘拉起来，
+                // 一长按一松手键盘闪两下（用户报的「流程很乱」）。
+                properties = PopupProperties(focusable = false),
             ) {
                 DropdownMenuItem(
                     text = { Text("复制", style = MaterialTheme.typography.bodyMedium) },
@@ -2694,9 +3135,22 @@ private fun MessageRow(
                     text = { Text("删除", style = MaterialTheme.typography.bodyMedium) },
                     onClick = { menuOpen = false; onDelete(msg) },
                 )
+                // 「选中」是复制文字用的：图片/视频没有可选文字，直接不给这一项。
+                val mediaOnlyMenu = (msg.mediaKind == "image" || msg.mediaKind == "video")
+                if (!mediaOnlyMenu) {
+                    DropdownMenuItem(
+                        text = { Text("选中", style = MaterialTheme.typography.bodyMedium) },
+                        onClick = { menuOpen = false; onSelect(msg.text) },
+                    )
+                }
+                // 采集入口：把卡片、媒体、引用等原始字段整份复制出去，
+                // 这样排查「卡片长得不对 / 引用跳不过去」时能拿到用户环境的真数据，而不是靠猜。
                 DropdownMenuItem(
-                    text = { Text("选中", style = MaterialTheme.typography.bodyMedium) },
-                    onClick = { menuOpen = false; onSelect(msg.text) },
+                    text = { Text("查看调试信息", style = MaterialTheme.typography.bodyMedium) },
+                    onClick = {
+                        menuOpen = false
+                        viewer = "调试信息" to debugInfoOf(msg, roleRaw)
+                    },
                 )
                 // 自己发的消息额外给「撤回」——这条不属于菜单风格问题，是功能，不能丢。
                 if (outgoing && !msg.recalled) {
@@ -2705,6 +3159,42 @@ private fun MessageRow(
                         onClick = { menuOpen = false; onRecall(msg) },
                     )
                 }
+            }
+
+            // ⚠️ 这个弹窗必须在 DropdownMenu **外面**：放里面的话菜单一关（expanded=false）
+            // 整个 menu 内容就不再组合，弹窗会跟着不显示，点「查看」像没反应一样。
+            viewer?.let { (vTitle, vBody) ->
+                AlertDialog(
+                    onDismissRequest = { viewer = null },
+                    title = { Text(vTitle, style = MaterialTheme.typography.titleMedium) },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    vBody,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(vBody))
+                            android.widget.Toast
+                                .makeText(context, "已复制", android.widget.Toast.LENGTH_SHORT)
+                                .show()
+                            viewer = null
+                        }) { Text("复制") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { viewer = null }) { Text("关闭") }
+                    },
+                )
             }
         }
     }
@@ -2716,13 +3206,11 @@ private fun MessageRow(
  * 只显示前 3 条做预览，点一下打开全屏查看器看全部。
  */
 @Composable
-private fun ChatRecordBubble(record: ChatRecord, onOpen: () -> Unit) {
+private fun ChatRecordBubble(record: ChatRecord) {
     Column(
         modifier = Modifier
             .width(230.dp)
-            .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.medium)
-            .clickable(onClick = onOpen)
-            .padding(horizontal = Tokens.Space.M, vertical = Tokens.Space.S),
+            .padding(horizontal = Tokens.Space.XS, vertical = Tokens.Space.XS),
     ) {
         Text(
             record.title.removeSurrounding("[", "]"),
@@ -2787,6 +3275,46 @@ private fun ChatRecordViewer(
     avatarFor: (String) -> String?,
 ) {
     val clipboard = LocalClipboardManager.current
+    val rawContext = androidx.compose.ui.platform.LocalContext.current
+    // 查看原文：和「查看调试信息」同一套交互（弹窗 + 选择 + 复制），不再直接抢剪贴板。
+    var showRaw by remember { mutableStateOf(false) }
+    if (showRaw) {
+        AlertDialog(
+            onDismissRequest = { showRaw = false },
+            title = { Text("记录原文", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            record.raw,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(record.raw))
+                    android.widget.Toast
+                        .makeText(
+                            rawContext,
+                            "已复制",
+                            android.widget.Toast.LENGTH_SHORT,
+                        )
+                        .show()
+                    showRaw = false
+                }) { Text("复制") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRaw = false }) { Text("关闭") }
+            },
+        )
+    }
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -2819,8 +3347,8 @@ private fun ChatRecordViewer(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    TextButton(onClick = { clipboard.setText(AnnotatedString(record.raw)) }) {
-                        Text("复制原文", style = MaterialTheme.typography.labelSmall)
+                    TextButton(onClick = { showRaw = true }) {
+                        Text("查看原文", style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
@@ -2882,7 +3410,43 @@ private fun ChatRecordViewer(
                                     )
                                     Spacer(Modifier.height(Tokens.Space.XS))
                                 }
-                                if (entry.content.isNotBlank()) {
+                                // 记录里的卡片消息：按卡片结构画，不要显示「[卡片消息] 图文H5 / title:…」
+                                entry.card?.let { card ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surface)
+                                            .padding(horizontal = Tokens.Space.S, vertical = Tokens.Space.S),
+                                    ) {
+                                        Text(
+                                            card.title.ifBlank { "卡片消息" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (card.desc.isNotBlank()) {
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                card.desc,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (card.source.isNotBlank()) {
+                                            Spacer(Modifier.height(Tokens.Space.S))
+                                            Text(
+                                                card.source,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (entry.content.isNotBlank() && entry.card == null) {
                                     SelectionContainer {
                                         Text(
                                             entry.content,

@@ -20,31 +20,35 @@ import androidx.compose.ui.unit.sp
  * 明暗两套都必须在，且深色不是反色：表面靠抬高变亮，彩色降饱和提亮。
  */
 object Tokens {
-    // 浅色
-    val BgLight = Color(0xFFF7F8FA)
+    // 浅色（15-移动端IM：暖纸底，不是纯白、也不是冷灰）
+    val BgLight = Color(0xFFF4F2EE)
     val SurfaceLight = Color(0xFFFFFFFF)
-    val Surface2Light = Color(0xFFF3F4F6)
-    val BorderLight = Color(0xFFE8EAF0)
-    val Text1Light = Color(0xFF111827)
-    val Text2Light = Color(0xFF6B7280)
-    val Text3Light = Color(0xFF9CA3AF)
+    val Surface2Light = Color(0xFFEFECE6)
+    /** 发丝线。移动端不用 0.5px——高 DPR 下会渲染成半透明一像素，看着像脏边。 */
+    val BorderLight = Color(0x12000000)
+    val Text1Light = Color(0xFF232019)
+    val Text2Light = Color(0xFF6D685F)
+    val Text3Light = Color(0xFFA09A8F)
     val AccentLight = Color(0xFF007AFF)
     val OnAccentLight = Color(0xFFFFFFFF)
     val AccentSoftLight = Color(0xFFE6F1FF)
     val DangerLight = Color(0xFFDC2626)
+    /** 未读角标（状态色，不跟着主题走）。 */
+    val UnreadLight = Color(0xFFFF3B30)
 
-    // 深色
-    val BgDark = Color(0xFF0E1013)
-    val SurfaceDark = Color(0xFF171A1F)
-    val Surface2Dark = Color(0xFF1E222A)
-    val BorderDark = Color(0xFF272B31)
-    val Text1Dark = Color(0xFFE9ECF1)
-    val Text2Dark = Color(0xFF9BA2AD)
-    val Text3Dark = Color(0xFF6E7480)
+    // 深色（不是反色：底带一点暖的近黑，表面靠抬高变亮）
+    val BgDark = Color(0xFF0C0B0A)
+    val SurfaceDark = Color(0xFF16150F)
+    val Surface2Dark = Color(0xFF1E1D17)
+    val BorderDark = Color(0x17FFFFFF)
+    val Text1Dark = Color(0xFFECEBE8)
+    val Text2Dark = Color(0xFF9B968C)
+    val Text3Dark = Color(0xFF6E6A62)
     val AccentDark = Color(0xFF0A84FF)
-    val OnAccentDark = Color(0xFF0E1013)
+    val OnAccentDark = Color(0xFF0C0B0A)
     val AccentSoftDark = Color(0xFF14283F)
     val DangerDark = Color(0xFFF87171)
+    val UnreadDark = Color(0xFFFF3B30)
 
     /** 间距：4 的倍数，成对用 8。 */
     object Space {
@@ -113,25 +117,47 @@ private val DarkColors = darkColorScheme(
     onTertiaryContainer = Tokens.AccentDark,
 )
 
-/** 圆角策略：卡片 14、气泡 16、输入框 9。 */
+/**
+ * 圆角策略（15-移动端IM）：气泡 16（尾角 5）/ composer 18 / 头像 13 / 标签 4~8。
+ *
+ * 气泡的尾角收窄是这套风格的方向暗示，必须和 [BubbleShapes] 一起用，不能用统一的 large。
+ */
 private val GuanJiShapes = Shapes(
     extraSmall = androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
-    small = androidx.compose.foundation.shape.RoundedCornerShape(9.dp),
-    medium = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+    small = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+    medium = androidx.compose.foundation.shape.RoundedCornerShape(13.dp),
     large = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
-    extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
+    extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
 )
+
+/**
+ * 气泡形状：贴头像那一侧的上角收到 5dp，其余 16dp。
+ *
+ * 「对方左上收窄、自己右上收窄」是 15 的签名特征之一——四角同圆角就失去"谁在说"的方向暗示。
+ */
+object BubbleShapes {
+    /** 收到的消息：左上收窄（头像在左）。 */
+    val Incoming = androidx.compose.foundation.shape.RoundedCornerShape(
+        5.dp, 16.dp, 16.dp, 16.dp,
+    )
+
+    /** 自己发的消息：右上收窄。 */
+    val Outgoing = androidx.compose.foundation.shape.RoundedCornerShape(
+        16.dp, 5.dp, 16.dp, 16.dp,
+    )
+}
 
 /**
  * 字号只有 4 档：17 / 14 / 12 / 11。层级靠字重与颜色拉开，不靠不断加大字号。
  */
 private val GuanJiTypography = Typography(
     headlineSmall = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold, lineHeight = 24.sp),
-    titleMedium = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold, lineHeight = 20.sp),
-    bodyLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Medium, lineHeight = 20.sp),
-    bodyMedium = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Normal, lineHeight = 22.sp),
+    titleMedium = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 21.sp),
+    bodyLarge = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium, lineHeight = 22.sp),
+    // 消息正文：14.5sp / 行高 1.6 —— 中文长消息在 1.4 行高下明显更累
+    bodyMedium = TextStyle(fontSize = 14.5.sp, fontWeight = FontWeight.Normal, lineHeight = 23.sp),
     bodySmall = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Normal, lineHeight = 18.sp),
-    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Normal, lineHeight = 15.sp),
+    labelSmall = TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.Normal, lineHeight = 14.sp),
 )
 
 @Composable

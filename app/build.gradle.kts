@@ -13,23 +13,12 @@ android {
         applicationId = "top.aryun.botclient"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.0.7"
+        versionCode = 43
+        versionName = "1.0.8"
 
-        /**
-         * 快捷登录（只给测试用）：构建时传 `-PquickLoginAppId=xxx -PquickLoginAppSecret=yyy`，
-         * 装完直接进主界面，不用再手输。
-         *
-         * 为什么用构建参数而不是 debug buildType：交付的是旁加载的 release 包，
-         * 预置在 debug 里根本不会进到用户手上。这样同一份代码、同一个包名，
-         * **正式发版不传参数，编进包的就是空串**，功能自然消失，不用记得删代码。
-         *
-         * ⚠️ 凭证会明文进入 APK，可被反编译取出：只用于自用测试包，不要外发。
-         */
-        val quickLoginAppId = (project.findProperty("quickLoginAppId") as String?).orEmpty()
-        val quickLoginAppSecret = (project.findProperty("quickLoginAppSecret") as String?).orEmpty()
-        buildConfigField("String", "QUICK_APP_ID", "\"$quickLoginAppId\"")
-        buildConfigField("String", "QUICK_APP_SECRET", "\"$quickLoginAppSecret\"")
+        // 快捷登录（构建期注入凭证）已整体移除（v1.0.8）：
+        // 那条路会把 AppSecret 明文编进 APK，可被反编译取出，不适合公开发布。
+        // 现在一律由用户在登录页手输 AppID / AppSecret。
     }
 
     /**

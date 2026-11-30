@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 图标底色：品牌蓝的轻微渐变，比纯色更有体积感，也更耐看 -->
+<!-- 图标底色：蓝紫渐变（QQ 机器人品牌色），从左上到右下微微加深。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -12,11 +12,10 @@
                 android:type="linear"
                 android:startX="0"
                 android:startY="0"
-                android:endX="108"
+                android:endX="64.8"
                 android:endY="108"
-                android:startColor="#2E96FF"
-                android:centerColor="#0A7BFF"
-                android:endColor="#0057D9" />
+                android:startColor="#7C8BFF"
+                android:endColor="#4351E8" />
         </aapt:attr>
     </path>
 </vector>

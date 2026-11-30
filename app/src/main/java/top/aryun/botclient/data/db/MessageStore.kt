@@ -66,6 +66,9 @@ interface MessageDao {
     suspend fun insert(message: MessageEntity): Long
 
     /** 最近 N 条；不带 offset 的重载会让 Room 的代码生成器报重复方法，所以分开命名。 */
+    @Query("SELECT * FROM message WHERE key = :key LIMIT 1")
+    suspend fun byKey(key: String): MessageEntity?
+
     @Query("SELECT * FROM message WHERE conversationKey = :key ORDER BY sentAt DESC LIMIT :limit")
     suspend fun pageRecent(key: String, limit: Int = 50): List<MessageEntity>
 
@@ -77,6 +80,10 @@ interface MessageDao {
 
     @Query("DELETE FROM message WHERE conversationKey = :key")
     suspend fun clear(key: String)
+
+    /** 回写附件 JSON（目前只用来记图片宽高比，避免重进会话时按错误比例裁切）。 */
+    @Query("UPDATE message SET mediaJson = :json WHERE key = :key")
+    suspend fun updateMediaJson(key: String, json: String)
 
     @Query("DELETE FROM message WHERE key = :key")
     suspend fun deleteByKey(key: String)

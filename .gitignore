@@ -25,6 +25,8 @@ captures/
 .qqspec/
 assets/
 icon_out/
+# QQBotBridge（另一个工程的源码解压 + 构建产物，不属于本仓库）
+/_analysis/
 build-log.txt
 ui-preview.png
 

@@ -7,6 +7,20 @@ data class ChatRecordAttachment(
     val isImage: Boolean,
 )
 
+/**
+ * 聊天记录里夹带的**卡片消息**。
+ *
+ * 平台把它摊成了纯文本：`[卡片消息] 图文H5` 后面跟一串 `title:` / `desc:` / `jump_url:` 行。
+ * 不抽出来的话，记录里显示的就是「[卡片消息] 图文H5 / title:… / desc:…」这一坨原文。
+ */
+data class ChatRecordCard(
+    val title: String,
+    val desc: String,
+    val url: String,
+    val avatar: String,
+    val source: String,
+)
+
 /** 合并转发里的一条消息。 */
 data class ChatRecordEntry(
     val sender: String,
@@ -26,6 +40,8 @@ data class ChatRecordEntry(
      * 不拆出来的话，用户看到的就是一坨标记混在正文里（真机反馈的问题）。
      */
     val quoted: String? = null,
+    /** 这条是卡片消息时，解析出来的卡片字段。 */
+    val card: ChatRecordCard? = null,
 ) {
     /** 卡片预览用的一行摘要。 */
     fun summary(): String {
@@ -83,6 +99,10 @@ object ChatRecordParser {
     private const val ENTRY_MARK = "=== 消息"
     private const val QUOTE_MARK = "[关联消息]"
     private const val TYPE_MARK = "[消息类型]"
+    private const val CARD_MARK = "[卡片消息]"
+
+    /** 卡片字段行：`title: …` / `desc: …` / `jump_url: …` / `avatar: …` 等。 */
+    private val CARD_FIELD = Regex("""^(title|desc|jump_url|avatar|tag|nickname|contact|preview|source|摘要)\s*:.*""")
 
     /** `--- 第1条 ---` 这种引用区里的分条线，不是正文。 */
     private val QUOTE_SEP = Regex("""^-{2,}.*-{2,}$""")
@@ -143,10 +163,18 @@ object ChatRecordParser {
         // 平台生成这段文本时会把整份记录重复一遍（真机样本：123123），
         // 而 QQ 自己只显示 3 条。只有刚好「整份重复一次」时才合并，避免误伤真的连发同样内容。
         val entries = collapseExactDouble(parsed)
+        // 平台会把整份记录重复写两遍（3 条变 6 条）。entries 已经去重，
+        // 但「查看原文」看的是 raw —— 那里还是双份，所以要连 raw 一起去掉后半段。
+        val deduped = entries.size < parsed.size
+        val rawText = if (deduped) {
+            blocks.take(blocks.size / 2).joinToString("\n") { it.joinToString("\n") }
+        } else {
+            text
+        }
         return ChatRecord(
             title = HEADER.find(text)?.value ?: "[聊天记录]",
             entries = entries,
-            raw = text,
+            raw = rawText,
         )
     }
 
@@ -165,6 +193,30 @@ object ChatRecordParser {
         val first = entries.subList(0, half).map { canonical(it) }
         val second = entries.subList(half, entries.size).map { canonical(it) }
         return if (first == second) entries.subList(0, half).toList() else entries
+    }
+
+    /** 把 `[卡片消息] 图文H5` 与后续的 `title:` / `desc:` / `jump_url:` 行拼成结构化卡片。 */
+    private fun parseCardLines(lines: List<String>): ChatRecordCard {
+        fun field(vararg keys: String): String {
+            for (line in lines) {
+                for (k in keys) {
+                    val sep = when {
+                        line.startsWith("$k:") -> ':'
+                        line.startsWith("$k：") -> '：'
+                        else -> null
+                    }
+                    if (sep != null) return line.substringAfter(sep).trim()
+                }
+            }
+            return ""
+        }
+        return ChatRecordCard(
+            title = field("title"),
+            desc = field("desc"),
+            url = field("jump_url"),
+            avatar = field("avatar"),
+            source = field("tag", "source"),
+        )
     }
 
     /**
@@ -195,6 +247,8 @@ object ChatRecordParser {
         var inQuote = false
         val quoteTexts = mutableListOf<String>()
         val texts = mutableListOf<String>()
+        // 卡片字段散落在整块里（有的在 [消息内容] 行内、有的在后续行），
+        // 所以不靠顺序收集，最后统一从整个 block 里扫。
         val attachments = mutableListOf<ChatRecordAttachment>()
 
         fun flushAttachment() {
@@ -244,6 +298,8 @@ object ChatRecordParser {
 
                 line.startsWith(TYPE_MARK) -> inQuote = false
 
+                line.startsWith(CARD_MARK) -> Unit
+
                 QUOTE_SEP.matches(line) -> Unit
 
                 // 引用区优先于附件/正文：被引用的内容里也可能带「名:」「URL:」字样。
@@ -268,12 +324,16 @@ object ChatRecordParser {
         val content = texts.joinToString("\n").trim()
         val quoted = quoteTexts.joinToString("\n").trim().ifBlank { null }
         // 只有引用、没有正文也算一条（QQ 里确实能只引用不说话）。
-        if (content.isEmpty() && attachments.isEmpty() && quoted == null) return null
+        // 判定只需「块里出现过 [卡片消息]」；字段从整块所有行里扫，不依赖行序。
+        val card = if (lines.any { it.contains(CARD_MARK) }) parseCardLines(lines) else null
+        // 只有引用、没有正文也算一条（QQ 里确实能只引用不说话）；只有卡片也算。
+        if (content.isEmpty() && attachments.isEmpty() && quoted == null && card == null) return null
         return ChatRecordEntry(
             sender = sender,
             content = content,
             attachments = attachments,
             quoted = quoted,
+            card = card,
         )
     }
 }

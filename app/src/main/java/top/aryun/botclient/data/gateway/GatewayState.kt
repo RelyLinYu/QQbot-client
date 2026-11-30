@@ -88,6 +88,8 @@ data class Attachment(
     val voiceWavUrl: String?,
     /** 语音：平台提供的 ASR 文本。 */
     val asrText: String?,
+    /** 文件大小（字节）。平台不一定给，没有就是 null。 */
+    val size: Long? = null,
 )
 
 /**
@@ -133,6 +135,16 @@ data class IncomingMessage(
     val authorUserOpenId: String? = null,
     /** 发送者是不是机器人（`author.bot`），用来在昵称后标 Bot。 */
     val authorIsBot: Boolean = false,
+    /**
+     * 发言人的群内角色（原始字符串）。
+     *
+     * 朋友实测：官方机器人**在消息事件里就能收到**权限字段（群主 / 管理员 / 群成员三级），
+     * 不用等群成员列表接口。字段可能叫 member_role / role / member_type，全部兜一遍，
+     * 拿不到才退回成员列表。
+     */
+    val authorRole: String? = null,
+    /** `author` 对象的完整原文。只在调试信息里展示，用来确认角色字段到底叫什么。 */
+    val authorJson: String? = null,
     /** 结构化卡片（ark_data）原始 JSON，用来画卡片气泡。 */
     val arkJson: String? = null,
 )

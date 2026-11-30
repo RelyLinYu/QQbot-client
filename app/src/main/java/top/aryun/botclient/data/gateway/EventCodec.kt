@@ -93,6 +93,13 @@ internal object EventCodec {
             authorUserOpenId = author.optString("id").ifBlank { author.optString("user_openid") }
                 .takeIf { it.isNotBlank() },
             authorIsBot = author.optBoolean("bot", false),
+            // 群角色三级：群主 / 管理员 / 群成员。字段名先按官方最可能的名字挨个兜。
+            authorRole = listOf("member_role", "role", "member_type", "role_type")
+                .firstNotNullOfOrNull { key ->
+                    author.optString(key).takeIf { it.isNotBlank() }
+                },
+            // 整个 author 原样留下：一次就能看出角色字段叫什么、有没有值。
+            authorJson = author.toString(),
             arkJson = parseArk(data),
         )
     }
@@ -128,15 +135,14 @@ internal object EventCodec {
     }
 
     /**
-     * 结构化卡片：顶层 `ark_data` 或 `msg_elements[].ark_data`（引用/嵌套里也会有）。
-     * 原样存 JSON，渲染交给 UI。
+     * 结构化卡片：**只取顶层 `ark_data`**。
+     *
+     * 曾经也从 `msg_elements[].ark_data` 兜底，结果踩了个大坑：一条「引用卡片 + 正文 1」的消息，
+     * msg_elements 里放的是**被引用的那张卡片**，兜底一取就把整条消息渲染成了卡片，
+     * 用户发的正文「1」直接消失。`msg_elements` 是引用内容的容器，不是本条消息的内容。
      */
     private fun parseArk(data: JSONObject): String? {
         data.optJSONObject("ark_data")?.let { return it.toString() }
-        val elements = data.optJSONArray("msg_elements") ?: return null
-        for (i in 0 until elements.length()) {
-            elements.optJSONObject(i)?.optJSONObject("ark_data")?.let { return it.toString() }
-        }
         return null
     }
 
@@ -165,6 +171,8 @@ internal object EventCodec {
                     height = item.optInt("height").takeIf { it > 0 },
                     voiceWavUrl = item.optString("voice_wav_url").ifBlank { null },
                     asrText = item.optString("asr_refer_text").ifBlank { null },
+                    size = item.optLong("size").takeIf { it > 0 }
+                        ?: item.optLong("file_size").takeIf { it > 0 },
                 )
             }
         }

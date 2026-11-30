@@ -7,7 +7,10 @@ import android.net.Uri
 import android.widget.VideoView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,8 +36,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -127,6 +133,73 @@ fun VideoThumb(url: String?, modifier: Modifier = Modifier) {
  *      → 底部一条半透明控制条：时间 + 进度条 + 后退 10s / 播放暂停 / 前进 10s
  *      → 顶部左侧关闭。
  */
+/**
+ * 播放器进度条（自绘）。
+ *
+ * - 轨道 3dp、圆角；已播放段纯白，未播放段白 28%
+ * - 圆点 5dp，拖动时放大到 7dp
+ * - 按下即定位（不用等抬起），松手才真正 seek
+ */
+@Composable
+private fun VideoSeekBar(
+    progress: Float,
+    onScrub: (Float) -> Unit,
+    onCommit: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var dragging by remember { mutableStateOf(false) }
+    var live by remember { mutableStateOf(0f) }
+    val shown = (if (dragging) live else progress).coerceIn(0f, 1f)
+
+    Canvas(
+        modifier = modifier
+            .height(32.dp)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    dragging = true
+                    live = (down.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onScrub(live)
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) break
+                        live = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        onScrub(live)
+                        change.consume()
+                    }
+                    dragging = false
+                    onCommit(live)
+                }
+            },
+    ) {
+        val cy = size.height / 2f
+        val trackH = 3.dp.toPx()
+        val radius = (if (dragging) 7.dp else 5.dp).toPx()
+        val startX = radius
+        val endX = size.width - radius
+        // 底轨
+        drawLine(
+            color = Color.White.copy(alpha = 0.28f),
+            start = Offset(startX, cy),
+            end = Offset(endX, cy),
+            strokeWidth = trackH,
+            cap = StrokeCap.Round,
+        )
+        // 已播放
+        val x = startX + (endX - startX) * shown
+        drawLine(
+            color = Color.White,
+            start = Offset(startX, cy),
+            end = Offset(x, cy),
+            strokeWidth = trackH,
+            cap = StrokeCap.Round,
+        )
+        // 圆点
+        drawCircle(color = Color.White, radius = radius, center = Offset(x, cy))
+    }
+}
+
 @Composable
 fun VideoPlayerDialog(url: String, onClose: () -> Unit) {
     var player by remember { mutableStateOf<VideoView?>(null) }
@@ -233,35 +306,42 @@ fun VideoPlayerDialog(url: String, onClose: () -> Unit) {
                     .fillMaxWidth()
                     .background(Color.Black.copy(alpha = 0.45f))
                     .safeDrawingPadding()
-                    .padding(horizontal = Tokens.Space.L, vertical = Tokens.Space.S),
+                    // 再往上抬一点：进度条正好压在手势导航条上，容易误触（用户反馈贴底）。
+                    .padding(start = Tokens.Space.L, end = Tokens.Space.L, top = Tokens.Space.S, bottom = 14.dp),
             ) {
+                // 进度条自己画：细轨道 + 已播放白段 + 小圆点。
+                // Material 的 Slider 在黑底上会露出淡紫轨道和大号圆点，跟播放器完全不搭。
+                val shownMs = if (dragging) dragValue.toInt() else position
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val shown = if (dragging) dragValue.toInt() else position
                     Text(
-                        formatTime(shown),
+                        formatTime(shownMs),
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.width(48.dp),
+                        modifier = Modifier.width(52.dp),
                     )
-                    Slider(
-                        value = if (dragging) dragValue else position.toFloat(),
-                        onValueChange = {
-                            dragging = true
-                            dragValue = it
+                    VideoSeekBar(
+                        progress = if (duration > 0) {
+                            (if (dragging) dragValue else position.toFloat()) / duration
+                        } else {
+                            0f
                         },
-                        onValueChangeFinished = {
-                            player?.seekTo(dragValue.toInt())
-                            position = dragValue.toInt()
+                        onScrub = {
+                            dragging = true
+                            dragValue = it * duration
+                        },
+                        onCommit = { ratio ->
+                            val target = (ratio * duration).toInt().coerceIn(0, duration)
+                            player?.seekTo(target)
+                            position = target
                             dragging = false
                         },
-                        valueRange = 0f..(duration.coerceAtLeast(1)).toFloat(),
                         modifier = Modifier.weight(1f),
                     )
                     Text(
                         formatTime(duration),
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.width(48.dp),
+                        modifier = Modifier.width(52.dp),
                     )
                 }
                 Row(

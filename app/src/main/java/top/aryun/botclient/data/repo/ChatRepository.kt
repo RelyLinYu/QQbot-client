@@ -109,6 +109,8 @@ class ChatRepository(private val db: AppDatabase) {
         mediaUrl: String? = null,
         mediaKind: String? = null,
         quotedPreview: String? = null,
+        /** 引用了谁（目标消息的 ref_idx）。不存的话点自己的引用条定位不到原消息。 */
+        quotedRefIdx: String? = null,
     ) {
         val dedupKey = "out:${platformMsgId ?: at}"
         messageDao.insert(
@@ -130,6 +132,7 @@ class ChatRepository(private val db: AppDatabase) {
                 platformMsgId = platformMsgId,
                 quoteRef = quoteRef,
                 quotedPreview = quotedPreview,
+                quotedRefIdx = quotedRefIdx,
             ),
         )
 
@@ -149,6 +152,20 @@ class ChatRepository(private val db: AppDatabase) {
     /** 只删本地一条消息（撤回成功后调用，或用户手动删除）。 */
     suspend fun deleteLocal(conversationKey: String, messageKey: String) {
         messageDao.deleteByKey(messageKey)
+    }
+
+    /**
+     * 记住一张图的真实宽高比。
+     *
+     * 为什么要落库：收到的图片没有尺寸字段，只能解码后才知道比例。
+     * 不存的话每次重进会话都要「先按 4:3 猜 → 加载完再纠正」，
+     * 中间那一下会把竖图裁掉一大块（用户报的「重进后图片变形被遮挡」）。
+     */
+    suspend fun updateMediaRatio(messageKey: String, ratio: Float) {
+        val entity = messageDao.byKey(messageKey) ?: return
+        val json = runCatching { org.json.JSONObject(entity.mediaJson.orEmpty()) }.getOrNull() ?: return
+        json.put("ratio", ratio.toDouble())
+        messageDao.updateMediaJson(messageKey, json.toString())
     }
 
     /** 撤回成功：平台侧已经没了，本地保留内容并打「已撤回」标记。 */

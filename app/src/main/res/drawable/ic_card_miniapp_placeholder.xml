@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「QQ小程序」标识的占位图标。
+
+  QQ 的 miniapp 卡片底部有一栏「▣ QQ小程序」，那个小方块图标同样不在 ark_data 里
+  （是客户端内置资源）。这里用一个四格图形占位，至少让结构跟 QQ 对上。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#9A9488"
+        android:pathData="M3,3h8v8h-8zM13,3h8v8h-8zM3,13h8v8h-8zM13,13h8v8h-8z" />
+</vector>

@@ -46,10 +46,6 @@ class SettingsStore(context: Context) {
      * 快捷登录（构建期注入凭证）必须能被关掉，否则用户退出后会立刻被重新登进去，
      * 变成一个「退不出去」的死循环。退出一次就永久关掉，直到清数据重装。
      */
-    var quickLoginDisabled: Boolean
-        get() = prefs.getBoolean(KEY_QUICK_LOGIN_DISABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_QUICK_LOGIN_DISABLED, value).apply()
-
     // ---- 群号（按会话 key 存） ----
 
     fun groupNumbers(): Map<String, String> = mapByPrefix(PREFIX_GROUP_NO)
@@ -127,7 +123,6 @@ class SettingsStore(context: Context) {
     private companion object {
         const val PREFS = "guanji.settings"
         const val KEY_SEND_MODE = "send_mode"
-        const val KEY_QUICK_LOGIN_DISABLED = "quick_login_disabled"
         const val KEY_FULL_GROUPS = "full_groups"
         const val KEY_PINNED = "pinned"
         const val PREFIX_GROUP_NO = "group_no:"

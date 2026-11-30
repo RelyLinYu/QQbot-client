@@ -8,7 +8,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.aryun.botclient.App
 import top.aryun.botclient.data.ChatRecordParser
 import top.aryun.botclient.data.SendMode
@@ -45,8 +47,18 @@ data class ChatMessageUi(
     val platformMsgId: String? = null,
     /** 附件地址：本机选图是 content://，对方发来是 https://。 */
     val mediaUrl: String? = null,
+    /** 图片宽高比（w/h）。从库里读出来的真实比例，没有就 null（UI 再解码补上并回写）。 */
+    val mediaRatio: Float? = null,
     /** image / video / voice / file；null 表示纯文本。 */
     val mediaKind: String? = null,
+    /** 文件消息的真实文件名（卡片左上角显示）。 */
+    val fileName: String? = null,
+    /** 文件大小（字节）。平台不给时为 null。 */
+    val fileSize: Long? = null,
+    /** 这条消息作者在群里的原始角色值（调试用，界面不直接显示）。 */
+    val memberRoleRaw: String? = null,
+    /** 发言人 author 原文（调试用）。 */
+    val authorJson: String? = null,
     /** 已撤回：平台侧撤回成功，本地保留内容并打标。 */
     val recalled: Boolean = false,
     /** 发送者自己的用户 openid（群消息里要靠它发起私聊）。 */
@@ -119,6 +131,15 @@ sealed interface GroupAdminStatus {
     data class Unknown(val reason: String) : GroupAdminStatus
 }
 
+/** 一条文件消息的下载进度。 */
+data class DownloadUi(
+    /** 0f..1f；null 表示大小未知。 */
+    val progress: Float? = null,
+    val done: Boolean = false,
+    /** 完成后实际保存位置（给用户看的路径）。 */
+    val savedPath: String? = null,
+)
+
 data class UiState(
     val loggedIn: Boolean = false,
     val appId: String = "",
@@ -166,6 +187,23 @@ data class UiState(
     val memberActionBusy: Boolean = false,
     /** 群会话 key → 成员列表分页状态。 */
     val groupMembers: Map<String, GroupMembersUi> = emptyMap(),
+    /**
+     * openid → 群内角色（`member` / `admin` / `owner`）。
+     *
+     * 消息事件里**不带**成员角色，只能靠群成员列表接口补。
+     * 那个接口挂 11253 白名单，拿不到时这里就是空的，界面自然不显示角色标签。
+     */
+    val memberRoles: Map<String, String> = emptyMap(),
+    /**
+     * 待发送的 @ 目标（member_openid → 昵称）。
+     *
+     * 为什么要单独记：平台**只在 markdown 消息里**支持真实 @
+     * （官方文本交互文档：`<qqbot-at-user id="" />` 支持的消息类型是「markdown 消息」）。
+     * 普通文本消息里发 `<@openid>` 一律渲染成纯文本，这就是以前「假 @」的根因。
+     */
+    val pendingMentions: Map<String, String> = emptyMap(),
+    /** 文件消息 key → 下载进度。 */
+    val downloads: Map<String, DownloadUi> = emptyMap(),
 )
 
 class AppViewModel : ViewModel() {
@@ -187,25 +225,14 @@ class AppViewModel : ViewModel() {
     private var tokenExpiresAt = 0L
 
     init {
-        // 构建期注入的快捷登录（构建时传 -PquickLoginAppId/-PquickLoginAppSecret）。
-        // 正式发版不传参数 → 这两个是空串 → 行为与手动登录完全一致。
-        // 只在本地还没有凭证时填，且用户手动退出过就不再填——否则会「退不出去」。
-        val quickId = top.aryun.botclient.BuildConfig.QUICK_APP_ID
-        val quickSecret = top.aryun.botclient.BuildConfig.QUICK_APP_SECRET
-        if (!settings.quickLoginDisabled &&
-            (credentials.appId == null || credentials.appSecret == null) &&
-            quickId.isNotBlank() && quickSecret.isNotBlank()
-        ) {
-            credentials.appId = quickId
-            credentials.appSecret = quickSecret
-        }
-
         val loggedIn = credentials.appId != null && credentials.appSecret != null
         _state.update {
             it.copy(
                 loggedIn = loggedIn,
                 appId = credentials.appId.orEmpty(),
-                sendMode = settings.sendMode,
+                // 发送方式固定「自动」，不再提供切换（设置页已移除）。
+                // 即使本机存过 Active/Passive 的旧值也忽略，避免行为跟界面不一致。
+                sendMode = SendMode.Auto,
                 groupNumbers = settings.groupNumbers(),
                 contactQqs = settings.contactQqs(),
                 fullMessageGroups = settings.fullMessageGroups(),
@@ -277,7 +304,6 @@ class AppViewModel : ViewModel() {
         credentials.clear()
         tokenCache = null
         // 主动退出 = 不想再被快捷登录顶回来，永久关掉（清数据重装才恢复）。
-        settings.quickLoginDisabled = true
         _state.value = UiState()
     }
 
@@ -321,14 +347,48 @@ class AppViewModel : ViewModel() {
 
     fun closeChat() = _state.update { it.copy(openChatKey = null) }
 
-    fun updateDraft(text: String) = _state.update { it.copy(draft = text) }
-
-    /** 左滑消息 → 设为引用目标（QQ 的手感）。 */
-    fun setQuote(message: ChatMessageUi) = _state.update {
-        it.copy(pendingQuote = message, notice = null, error = null)
+    fun updateDraft(text: String) = _state.update { st ->
+        // 待 @ 列表跟着草稿走：用户把「@昵称」删了，就不该再 @ 他。
+        val alive = st.pendingMentions.filter { (_, name) -> text.contains("@$name") }
+        st.copy(draft = text, pendingMentions = alive)
     }
 
-    fun clearQuote() = _state.update { it.copy(pendingQuote = null) }
+    /** 左滑消息 → 设为引用目标（QQ 的手感）。 */
+    /**
+     * 左滑引用：跟 QQ 一样，**自动 @ 上被引用消息的发送者**。
+     *
+     * 只记 openid、不往草稿里插「@昵称」文本——发送时由 [outgoingContent] 拼
+     * `<qqbot-at-user>` 标签，输入框保持干净。
+     * 自己发的消息不 @（引用自己的话再 @ 自己没意义）。
+     */
+    fun setQuote(message: ChatMessageUi) = _state.update { st ->
+        val autoMention = if (message.direction == "in" && message.authorId.isNotBlank()) {
+            mapOf(message.authorId to message.authorName)
+        } else {
+            emptyMap()
+        }
+        // 输入框里真的插 "@昵称 "，用户想删就删——删了 [updateDraft] 会把对应的 @ 也撤掉。
+        val marker = if (autoMention.isEmpty()) "" else "@${message.authorName} "
+        val draft = if (marker.isBlank() || st.draft.startsWith(marker)) st.draft else marker + st.draft
+        st.copy(
+            pendingQuote = message,
+            pendingMentions = st.pendingMentions + autoMention,
+            draft = draft,
+            notice = null,
+            error = null,
+        )
+    }
+
+    /** 取消引用时，把「引用带出来的那个 @」一起撤掉（手动 @ 的保留）。 */
+    fun clearQuote() = _state.update { st ->
+        val quoted = st.pendingQuote
+        val remaining = if (quoted != null && quoted.direction == "in") {
+            st.pendingMentions - quoted.authorId
+        } else {
+            st.pendingMentions
+        }
+        st.copy(pendingQuote = null, pendingMentions = remaining)
+    }
 
     /**
      * 长按头像 → 插入对方昵称。
@@ -337,9 +397,13 @@ class AppViewModel : ViewModel() {
      * 四种写法在群聊里**全部被渲染成纯文本**（真机截图确认），所以机器人无法在群里真正 @ 到人。
      * 这里只插入可读的 `@昵称`，并提示对方不会收到提醒，避免误导。
      */
-    fun mention(displayName: String) {
+    fun mention(memberOpenid: String, displayName: String) {
         val name = displayName.trim()
         if (name.isEmpty()) return
+        if (memberOpenid.isBlank()) {
+            _state.update { it.copy(error = "这个成员没有 openid，@ 不了") }
+            return
+        }
         val marker = "@$name "
         _state.update { st ->
             if (st.draft.startsWith(marker)) {
@@ -347,10 +411,41 @@ class AppViewModel : ViewModel() {
             } else {
                 st.copy(
                     draft = marker + st.draft,
-                    notice = "已插入 @$name（假@）",
+                    pendingMentions = st.pendingMentions + (memberOpenid to name),
                 )
             }
         }
+    }
+
+    /**
+     * 把「草稿 + 待 @ 目标」组装成真正要发出去的 content。
+     *
+     * - 没有 @ 目标 → 原样纯文本，`markdown = false`
+     * - 有 @ 目标 → 用 markdown 消息，正文前拼 `<qqbot-at-user id="…" />`，
+     *   并把草稿里那串给人看的「@昵称 」剥掉（否则会显示两遍）
+     */
+    private fun outgoingContent(text: String): Pair<String, Boolean> {
+        val mentions = _state.value.pendingMentions
+        if (mentions.isEmpty()) return text to false
+
+        val prefix = mentions.entries.joinToString("") {
+            "<qqbot-at-user id=\"${it.key}\" /> "
+        }
+        var body = text
+        for (name in mentions.values) {
+            // 宽松剥离：`@昵称 `、`@昵称`（用户可能删掉了尾空格）都要吃掉。
+            // 只认带空格的写法时，残留的「@昵称」会和 markdown 标签一起渲染成**两个 @**。
+            val marker = "@$name"
+            while (true) {
+                val trimmed = body.trimStart()
+                if (!trimmed.startsWith(marker)) break
+                body = trimmed.removePrefix(marker).trimStart()
+            }
+        }
+        // 只 @ 不说话时，content 会只剩一个标签（尾部还有空格）。
+        // 补一个零宽空格，避免平台把「纯 @ 标签」当成空正文再补一次 @，显示成两个。
+        val finalBody = if (body.isBlank()) "​" else body
+        return (prefix + finalBody) to true
     }
 
     /**
@@ -820,8 +915,12 @@ class AppViewModel : ViewModel() {
                 platformMsgId = msg.eventId.ifBlank { null },
                 mediaUrl = if (mediaKind == "voice") voiceUrl?.voiceWavUrl ?: voiceUrl?.url else first?.url,
                 mediaKind = mediaKind,
+                fileName = first?.fileName,
+                fileSize = first?.size,
                 peerOpenId = msg.authorUserOpenId,
                 isBot = msg.authorIsBot,
+                memberRoleRaw = msg.authorRole,
+                authorJson = msg.authorJson,
                 quotedPreview = msg.quotedPreview,
                 quotedRefIdx = msg.quotedRefIdx,
                 arkJson = msg.arkJson,
@@ -875,17 +974,17 @@ class AppViewModel : ViewModel() {
             return
         }
 
+        // 有 @ 目标时必须走 markdown，否则 @ 不生效（见 pendingMentions 的注释）。
+        val (plainContent, plainMarkdown) = outgoingContent(text)
         val plain = api.sendMessage(
             baseUrl = QqBotApi.DEFAULT_BASE_URL,
             token = token,
             kind = conv.kind,
             targetId = conv.targetId,
-            content = text,
+            content = plainContent,
             replyToMsgId = null,
             msgSeq = null,
-            // 群聊的 msg_type=2 实测不渲染 Markdown（API 收下了但客户端显示原文），
-            // 所以不再假装支持：统一按纯文本发。
-            markdown = false,
+            markdown = plainMarkdown,
         )
 
         if (plain is ApiResult.Ok) {
@@ -901,14 +1000,16 @@ class AppViewModel : ViewModel() {
             return
         }
 
+        val (passiveContent, passiveMarkdown) = outgoingContent(text)
         val passive = api.sendMessage(
             baseUrl = QqBotApi.DEFAULT_BASE_URL,
             token = token,
             kind = conv.kind,
             targetId = conv.targetId,
-            content = text,
+            content = passiveContent,
             replyToMsgId = acquired.window.triggerMsgId,
             msgSeq = acquired.window.usedReplies + 1,
+            markdown = passiveMarkdown,
             // 引用气泡靠这个字段：优先左滑选中的那条，其次触发消息的 msg_idx；
             // 两者都没有时退回事件 id——实测平台也认（探针第 3 条显示了引用）。
             quoteMessageId = _state.value.pendingQuote?.quoteRef
@@ -979,19 +1080,21 @@ class AppViewModel : ViewModel() {
             return
         }
 
+        // 引用 + @ 要同时成立：@ 只在 markdown 里生效，所以有 @ 目标时整条走 markdown，
+        // 引用仍靠 message_reference 那个字段，两者不冲突。
+        val (quotedContent, quotedMarkdown) = outgoingContent(text)
         val result = api.sendMessage(
             baseUrl = QqBotApi.DEFAULT_BASE_URL,
             token = token,
             kind = conv.kind,
             targetId = conv.targetId,
-            content = text,
+            content = quotedContent,
             replyToMsgId = acquired.window.triggerMsgId,
             msgSeq = acquired.window.usedReplies + 1,
-            // 引用气泡靠这个字段：优先左滑选中的那条，其次触发消息的 msg_idx；
-            // 两者都没有时退回事件 id——实测平台也认（探针第 3 条显示了引用）。
             quoteMessageId = _state.value.pendingQuote?.quoteRef
                 ?: acquired.window.triggerQuoteRef
                 ?: acquired.window.triggerMsgId,
+            markdown = quotedMarkdown,
         )
 
         when (result) {
@@ -1017,10 +1120,16 @@ class AppViewModel : ViewModel() {
         notice: String? = null,
         mediaUrl: String? = null,
         mediaKind: String? = null,
+        fileName: String? = null,
+        fileSize: Long? = null,
         clearDraft: Boolean = true,
         quotedPreview: String? = null,
     ) {
         val at = System.currentTimeMillis()
+        // 自己发的引用消息也要记住「引用了谁」。
+        // 之前只存了 quotedPreview（摘要文本），没存 quotedRefIdx，
+        // 于是点自己这条消息的引用条必然「定位不到原消息」。
+        val quotedRefIdx = _state.value.pendingQuote?.quoteRef
         viewModelScope.launch {
             runCatching {
                 repo.saveOutgoing(
@@ -1032,6 +1141,7 @@ class AppViewModel : ViewModel() {
                     mediaUrl,
                     mediaKind,
                     quotedPreview,
+                    quotedRefIdx,
                 )
             }
         }
@@ -1047,13 +1157,17 @@ class AppViewModel : ViewModel() {
                 platformMsgId = sent.id.ifBlank { null },
                 mediaUrl = mediaUrl,
                 mediaKind = mediaKind,
+                fileName = fileName,
+                fileSize = fileSize,
                 quotedPreview = quotedPreview,
+                quotedRefIdx = quotedRefIdx,
             )
             st.copy(
                 sending = false,
                 draft = if (clearDraft) "" else st.draft,
                 notice = notice,
                 pendingQuote = if (clearDraft) null else st.pendingQuote,
+                pendingMentions = if (clearDraft) emptyMap() else st.pendingMentions,
                 messages = st.messages + (key to (st.messages[key].orEmpty() + entry)),
                 conversations = st.conversations.map {
                     if (it.key == key) it.copy(lastText = text, lastAt = at) else it
@@ -1108,6 +1222,7 @@ class AppViewModel : ViewModel() {
             platformMsgId = platformMsgId,
             mediaUrl = media?.optString("url")?.takeIf { it.isNotBlank() },
             mediaKind = media?.optString("kind")?.takeIf { it.isNotBlank() },
+            mediaRatio = media?.optDouble("ratio", 0.0)?.toFloat()?.takeIf { it > 0f },
             recalled = recalled,
             isBot = authorIsBot,
             quotedPreview = quotedPreview,
@@ -1235,6 +1350,8 @@ class AppViewModel : ViewModel() {
                             MediaKind.Voice -> "voice"
                             MediaKind.File -> "file"
                         },
+                        fileName = if (mediaKind == MediaKind.File) fileName else null,
+                        fileSize = if (mediaKind == MediaKind.File) bytes.size.toLong() else null,
                     )
                 }
 
@@ -1243,6 +1360,298 @@ class AppViewModel : ViewModel() {
                 }
 
                 is ApiResult.Net -> _state.update { it.copy(sending = false, error = sent.message) }
+            }
+        }
+    }
+
+    /**
+     * 把文件消息下载到手机「下载」目录。
+     *
+     * 走系统的 DownloadManager：Android 10+ 写公共目录不需要任何权限，
+     * 而且断点续传、通知栏进度、完成后点开都由系统负责，比自己开线程写文件稳。
+     */
+    fun downloadFile(message: ChatMessageUi) {
+        val url = message.mediaUrl
+        if (url.isNullOrBlank()) {
+            _state.update { it.copy(error = "这条消息没有可下载的文件地址") }
+            return
+        }
+        val name = (message.fileName ?: message.text.removePrefix("[文件]").trim())
+            .ifBlank { "qqbot_file_${System.currentTimeMillis()}" }
+            .replace(Regex("[\\/:*?\"<>|]"), "_")
+        val msgKey = message.key
+        // 只有「正在下载」才拦；已完成或失败的允许再点一次重新下。
+        val existing = _state.value.downloads[msgKey]
+        if (existing != null && !existing.done) return
+
+        _state.update {
+            it.copy(downloads = it.downloads + (msgKey to DownloadUi(progress = 0f)), error = null)
+        }
+
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val response = okhttp3.OkHttpClient().newCall(
+                        okhttp3.Request.Builder().url(url).build(),
+                    ).execute()
+                    if (!response.isSuccessful) error("HTTP " + response.code)
+                    val body = response.body ?: error("响应为空")
+                    val total = body.contentLength()
+
+                    // 落到系统「下载」目录，用户在文件管理器里能直接找到。
+                    val output: java.io.OutputStream =
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            val values = android.content.ContentValues().apply {
+                                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                                put(
+                                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                                    android.os.Environment.DIRECTORY_DOWNLOADS,
+                                )
+                                // MIME 不填的话，文件管理器的「下载」分类里可能不显示它。
+                                put(
+                                    android.provider.MediaStore.MediaColumns.MIME_TYPE,
+                                    mimeOf(name),
+                                )
+                            }
+                            val uri = app.contentResolver.insert(
+                                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                values,
+                            ) ?: error("无法创建下载文件")
+                            app.contentResolver.openOutputStream(uri, "w")
+                                ?: error("无法写入下载文件")
+                        } else {
+                            @Suppress("DEPRECATION")
+                            val dir = android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS,
+                            ).apply { mkdirs() }
+                            java.io.FileOutputStream(java.io.File(dir, name))
+                        }
+
+                    var totalWritten = 0L
+                    output.use { out ->
+                        body.byteStream().use { input ->
+                            val buffer = ByteArray(8 * 1024)
+                            var written = 0L
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read <= 0) break
+                                out.write(buffer, 0, read)
+                                written += read
+                                totalWritten = written
+                                val ratio = if (total > 0) {
+                                    (written.toFloat() / total).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                _state.update { st ->
+                                    st.copy(
+                                        downloads = st.downloads + (
+                                            msgKey to DownloadUi(progress = ratio)
+                                            ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // 写完必须非空才算成功：之前 0 字节也报「已保存」，用户到目录里找不到文件。
+                    if (totalWritten <= 0L) error("下载内容为空，可能是链接已失效")
+                    name
+                }
+            }
+
+            outcome.onSuccess { saved ->
+                _state.update { st ->
+                    st.copy(
+                        downloads = st.downloads + (
+                            msgKey to DownloadUi(progress = 1f, done = true, savedPath = "下载/" + saved)
+                            ),
+                        notice = "已保存到「下载/" + saved + "」",
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { st ->
+                    st.copy(
+                        downloads = st.downloads - msgKey,
+                        error = "下载失败：" + (err.message ?: "未知原因"),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 复制重发：把这条消息按原样再发一次。
+     *
+     * 能力边界（平台限制，不是没做）：
+     * - **文本**：直接重发。
+     * - **图片 / 视频 / 语音 / 文件**：平台要求先上传拿 `file_info` 再发，所以是
+     *   「下载原文件 → 重新上传 → 发送」。收到的那种 `multimedia.nt.qq.com` 临时地址
+     *   带 rkey 会过期，过期了就只能报错，没法重发。
+     * - **卡片**：发不出去。发消息接口没有 ark 字段，平台只能收不能发。
+     */
+    fun resend(message: ChatMessageUi) {
+        val st = _state.value
+        val key = st.openChatKey ?: return
+        val conv = st.conversations.firstOrNull { it.key == key } ?: return
+        if (st.sending) return
+        if (message.direction == "sys") return
+        if (message.recalled) {
+            _state.update { it.copy(error = "已撤回的消息不能重发") }
+            return
+        }
+        if (message.arkJson != null) {
+            _state.update { it.copy(error = "平台不支持发送卡片消息，只能重发文本或媒体") }
+            return
+        }
+
+        val mediaKind = message.mediaKind
+        if (mediaKind == null) {
+            resendText(key, conv, message.text)
+        } else {
+            resendMedia(key, conv, message, mediaKind)
+        }
+    }
+
+    /**
+     * 图片解码出真实比例后回写。
+     *
+     * 只在「库里还没有这条比例」时写一次，避免每次滚动都打一次数据库。
+     */
+    fun rememberMediaRatio(message: ChatMessageUi, ratio: Float) {
+        if (ratio <= 0f) return
+        if (message.mediaRatio != null) return
+        val key = _state.value.openChatKey ?: return
+        // 内存态先更新，界面立刻用正确比例；再异步落库，下次进会话直接命中。
+        _state.update { st ->
+            st.copy(
+                messages = st.messages + (
+                    key to st.messages[key].orEmpty().map {
+                        if (it.key == message.key) it.copy(mediaRatio = ratio) else it
+                    }
+                    ),
+            )
+        }
+        viewModelScope.launch { runCatching { repo.updateMediaRatio(message.key, ratio) } }
+    }
+
+    /** 重发一条文本。和正常发送共用 [finishOk]，但不清草稿、不动待引用状态。 */
+    private fun resendText(key: String, conv: ConversationUi, text: String) {
+        if (text.isBlank()) {
+            _state.update { it.copy(error = "这条消息没有可重发的内容") }
+            return
+        }
+        _state.update { it.copy(sending = true, error = null, notice = null) }
+        viewModelScope.launch {
+            val token = ensureToken()
+            if (token == null) {
+                _state.update { it.copy(sending = false, error = "凭证已失效，无法重发") }
+                return@launch
+            }
+            val sent = api.sendMessage(
+                baseUrl = QqBotApi.DEFAULT_BASE_URL,
+                token = token,
+                kind = conv.kind,
+                targetId = conv.targetId,
+                content = text,
+                replyToMsgId = null,
+                msgSeq = null,
+            )
+            when (sent) {
+                is ApiResult.Ok -> finishOk(key, text, sent.value, clearDraft = false)
+                else -> _state.update {
+                    it.copy(sending = false, error = describeFailure(sent, "重发失败"))
+                }
+            }
+        }
+    }
+
+    /** 重发一条媒体：下载原文件 → 重新上传 → 发送。 */
+    private fun resendMedia(
+        key: String,
+        conv: ConversationUi,
+        message: ChatMessageUi,
+        mediaKind: String,
+    ) {
+        val url = message.mediaUrl
+        if (url.isNullOrBlank()) {
+            _state.update { it.copy(error = "这条消息没有可重发的文件") }
+            return
+        }
+        _state.update { it.copy(sending = true, error = null, notice = "正在准备重发…") }
+        viewModelScope.launch {
+            val token = ensureToken()
+            if (token == null) {
+                _state.update { it.copy(sending = false, error = "凭证已失效，无法重发") }
+                return@launch
+            }
+
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (url.startsWith("content://")) {
+                        app.contentResolver.openInputStream(android.net.Uri.parse(url))?.use { it.readBytes() }
+                    } else {
+                        // 收到的图片/视频是带 rkey 的临时地址，过期就下不回来了。
+                        okhttp3.OkHttpClient().newCall(
+                            okhttp3.Request.Builder().url(url).build(),
+                        ).execute().use { if (it.isSuccessful) it.body?.bytes() else null }
+                    }
+                }.getOrNull()
+            }
+            if (bytes == null || bytes.isEmpty()) {
+                _state.update {
+                    it.copy(sending = false, error = "原文件已失效（链接带时效），这条重发不了")
+                }
+                return@launch
+            }
+
+            val kind = when (mediaKind) {
+                "image" -> MediaKind.Image
+                "video" -> MediaKind.Video
+                "voice" -> MediaKind.Voice
+                else -> MediaKind.File
+            }
+            val ext = when (kind) {
+                MediaKind.Image -> "jpg"
+                MediaKind.Video -> "mp4"
+                MediaKind.Voice -> "wav"
+                MediaKind.File -> "bin"
+            }
+            val uploaded = app.mediaUploader.upload(
+                baseUrl = QqBotApi.DEFAULT_BASE_URL,
+                token = token,
+                kind = conv.kind,
+                targetId = conv.targetId,
+                bytes = bytes,
+                fileName = "resend_${System.currentTimeMillis()}.$ext",
+                mediaKind = kind,
+                onProgress = { step -> _state.update { it.copy(notice = step) } },
+            )
+            if (uploaded !is ApiResult.Ok) {
+                _state.update {
+                    it.copy(sending = false, error = describeFailure(uploaded, "重新上传失败"))
+                }
+                return@launch
+            }
+
+            val sent = api.sendMedia(
+                baseUrl = QqBotApi.DEFAULT_BASE_URL,
+                token = token,
+                kind = conv.kind,
+                targetId = conv.targetId,
+                fileInfo = uploaded.value.fileInfo,
+            )
+            when (sent) {
+                is ApiResult.Ok -> finishOk(
+                    key = key,
+                    text = message.text.ifBlank { "[${kind.label}]" },
+                    sent = sent.value,
+                    mediaUrl = message.mediaUrl,
+                    mediaKind = mediaKind,
+                    clearDraft = false,
+                )
+                else -> _state.update {
+                    it.copy(sending = false, error = describeFailure(sent, "重发失败"))
+                }
             }
         }
     }
@@ -1387,6 +1796,12 @@ class AppViewModel : ViewModel() {
                 }
             }
 
+            // 顺手把成员角色摸一遍（静默）：聊天页要靠它给「群主 / 管理员」挂标签。
+            // 成员列表接口只看白名单不看角色，所以不限制在「机器人是管理员」时拉。
+            if (_state.value.memberRoles.isEmpty()) {
+                loadGroupMembers(convKey, nextPage = false, silent = true)
+            }
+
             // 只有确认是管理员才拉禁言名单：不是管理员 / 权限查不动时这个 GET 必然失败，
             // 每次进群白打一次还会在错误日志里刷噪声。
             if (_state.value.botAdmin[conv.key] == GroupAdminStatus.Admin) {
@@ -1410,7 +1825,7 @@ class AppViewModel : ViewModel() {
      * 不是「管理员才能看」——接口只看白名单不看角色，所以入口对所有群会话开放。
      * 失败要原样说清楚：11253 是「白名单才可用」，不是「你没权限」，两者用户要做的事完全不同。
      */
-    fun loadGroupMembers(convKey: String, nextPage: Boolean = false) {
+    fun loadGroupMembers(convKey: String, nextPage: Boolean = false, silent: Boolean = false) {
         val conv = _state.value.conversations.firstOrNull { it.key == convKey } ?: return
         if (conv.kind != TargetKind.Group) return
 
@@ -1424,7 +1839,11 @@ class AppViewModel : ViewModel() {
             _state.update {
                 it.copy(
                     groupMembers = it.groupMembers + (
-                        convKey to current.copy(loading = true, error = null)
+                        convKey to current.copy(
+                            loading = true,
+                            // 静默拉取时连 loading 都不亮，避免聊天页闪一下「加载中」
+                            error = if (silent) current.error else null,
+                        )
                         ),
                 )
             }
@@ -1442,10 +1861,13 @@ class AppViewModel : ViewModel() {
 
             when (val r = api.fetchGroupMembers(QqBotApi.DEFAULT_BASE_URL, token, conv.targetId, cursor)) {
                 is ApiResult.Ok -> _state.update { st ->
+                    // 顺手把角色记下来：聊天页要靠它给管理员/群主挂标签。
+                    val roleMap = st.memberRoles + r.value.members.associate { it.openid to it.role }
                     val prev = if (nextPage) current.members else emptyList()
                     // 翻页期间可能有人进群/退群，按 openid 去重，避免同一个人出现两次。
                     val merged = prev + r.value.members.filterNot { m -> prev.any { it.openid == m.openid } }
                     st.copy(
+                        memberRoles = roleMap,
                         groupMembers = st.groupMembers + (
                             convKey to GroupMembersUi(
                                 loading = false,
@@ -1466,7 +1888,7 @@ class AppViewModel : ViewModel() {
                             convKey to current.copy(
                                 loading = false,
                                 loaded = true,
-                                error = failText(r, "取群成员失败"),
+                                error = if (silent) null else failText(r, "取群成员失败"),
                             )
                             ),
                     )
@@ -1478,7 +1900,7 @@ class AppViewModel : ViewModel() {
                             convKey to current.copy(
                                 loading = false,
                                 loaded = true,
-                                error = "网络异常：${r.message}",
+                                error = if (silent) null else "网络异常：${r.message}",
                             )
                             ),
                     )
@@ -1679,6 +2101,23 @@ class AppViewModel : ViewModel() {
      * 踢人失败的两个码含义完全不同（一个在群里开、一个在 WEB 端开），
      * 笼统回「没权限」等于让用户去两处瞎试。
      */
+    /** 按扩展名猜 MIME：MediaStore 不填的话文件管理器的「下载」分类里看不到。 */
+    private fun mimeOf(fileName: String): String = when (
+        fileName.substringAfterLast('.', "").lowercase()
+    ) {
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "mp4" -> "video/mp4"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "gif" -> "image/gif"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        "txt" -> "text/plain"
+        "apk" -> "application/vnd.android.package-archive"
+        else -> "application/octet-stream"
+    }
+
     private fun failText(result: ApiResult.Err, fallback: String): String =
         adminFailTextOf(result.code, result.message, fallback)
 
@@ -1697,8 +2136,8 @@ class AppViewModel : ViewModel() {
         fun timeText(at: Long): String =
             SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(at))
 
-        /** 气泡头部的精确时间，精确到秒（用户要求「时分秒」）。 */
+        /** 气泡头部的时间：带月日，形如 `08.29 15:30`（用户要求「带上月日，08.29 这样」）。 */
         fun timeFullText(at: Long): String =
-            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(at))
+            SimpleDateFormat("MM.dd HH:mm", Locale.getDefault()).format(Date(at))
     }
 }
